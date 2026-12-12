@@ -19,8 +19,8 @@
 %% write that arrived during the previous sync, and the number of writes
 %% that wait is bounded by the number that arrive during one sync. A limit
 %% on the number of writes in one call would let the writes that wait grow
-%% without bound when the disk is slow. After the call returns, this process sends
-%% `{written, self(), Seq}' to the server, where `Seq' is the highest
+%% without bound when the disk is slow. After the call returns, this process
+%% sends `{written, self(), Seq}' to the server, where `Seq' is the highest
 %% sequence number in the merged write.
 %%
 %% == Snapshots ==
@@ -81,20 +81,27 @@
 start_link(Id = {Name, _Node}, Mod, Args) ->
     case gen_server:start_link({local, name(Name)}, ?MODULE, {self(), Id, Mod, Args}, []) of
         {ok, Pid} ->
-            case gen_server:call(Pid, stored, infinity) of
-                {ok, Stored} -> {ok, Pid, Stored};
-                {error, Reason} -> {error, Reason}
-            end;
-        {error, {already_started, Old}} ->
-            Ref = erlang:monitor(process, Old),
-            receive
-                {'DOWN', Ref, process, Old, _Reason} -> start_link(Id, Mod, Args)
-            after ?STOP_TIMEOUT_MS ->
-                _ = erlang:demonitor(Ref, [flush]),
-                {error, {storage_process_still_running, Old}}
-            end;
+            ask_stored(Pid);
+        {error, {already_started, OldPid}} ->
+            start_link_after_stop(OldPid, Id, Mod, Args);
         {error, Reason} ->
             {error, Reason}
+    end.
+
+ask_stored(Pid) ->
+    maybe
+        {ok, Stored} ?= gen_server:call(Pid, stored, infinity),
+        {ok, Pid, Stored}
+    end.
+
+start_link_after_stop(OldPid, Id, Mod, Args) ->
+    Monitor = erlang:monitor(process, OldPid),
+    receive
+        {'DOWN', Monitor, process, OldPid, _Reason} ->
+            start_link(Id, Mod, Args)
+    after ?STOP_TIMEOUT_MS ->
+        _ = erlang:demonitor(Monitor, [flush]),
+        {error, {storage_process_still_running, OldPid}}
     end.
 
 %% @doc Sends a write. The storage process answers with
@@ -121,10 +128,6 @@ stop(Pid) ->
 name(Name) ->
     list_to_atom("peace_writer_" ++ atom_to_list(Name)).
 
-%% ---------------------------------------------------------------------------
-%% gen_server
-%% ---------------------------------------------------------------------------
-
 %% `init/1' does not fail when the backend fails to open. The server asks
 %% for the result with the `stored' call, and this process then stops. The
 %% server therefore receives the reason as a value and not as an exit
@@ -132,8 +135,10 @@ name(Name) ->
 init({Server, Id, Mod, Args}) ->
     ?ETA_LABEL({writer, Id}),
     case peace_storage:open(Mod, Id, Args) of
-        {ok, Storage, Stored} -> {ok, {opened, #state{server = Server, mod = Mod, storage = Storage}, Stored}};
-        {error, Reason} -> {ok, {failed, Reason}}
+        {ok, Storage, Stored} ->
+            {ok, {opened, #state{server = Server, mod = Mod, storage = Storage}, Stored}};
+        {error, Reason} ->
+            {ok, {failed, Reason}}
     end.
 
 handle_call(stored, _From, {opened, State, Stored}) ->
@@ -144,7 +149,7 @@ handle_call(_Other, _From, State) ->
     {reply, {error, unknown_call}, State}.
 
 handle_cast({write, Seq, Batch}, State) ->
-    write_groups(drain([{Seq, [Batch]}]), State);
+    write_groups(take_writes([{Seq, [Batch]}]), State);
 handle_cast({snapshot, Batch}, State = #state{mod = Mod, storage = Storage}) ->
     snapshot_step(catch peace_storage:snapshot_begin(Mod, Batch, Storage), State);
 handle_cast(_Other, State) ->
@@ -159,19 +164,34 @@ terminate(_Reason, #state{mod = Mod, storage = Storage}) ->
 terminate(_Reason, _State) ->
     ok.
 
-%% ---------------------------------------------------------------------------
-%% Internals
-%% ---------------------------------------------------------------------------
+%% Handles the result of one step of a snapshot. Before the next step, this
+%% function performs the writes that are in the mailbox.
+snapshot_step({done, Storage}, State = #state{server = Server}) ->
+    Server ! {snapshot_written, self()},
+    {noreply, State#state{storage = Storage}};
+snapshot_step({more, Storage}, State = #state{mod = Mod}) ->
+    case write_groups(take_writes([]), State#state{storage = Storage}) of
+        {noreply, AfterWrites = #state{storage = StorageAfterWrites}} ->
+            Step = (catch peace_storage:snapshot_continue(Mod, StorageAfterWrites)),
+            snapshot_step(Step, AfterWrites);
+        Stop ->
+            Stop
+    end;
+snapshot_step({error, Reason}, State) ->
+    {stop, {shutdown, {storage_failed, Reason}}, State};
+snapshot_step({'EXIT', Reason}, State) ->
+    {stop, {shutdown, {storage_failed, Reason}}, State}.
 
 %% Calls the backend once for each group, in order, and reports each group
 %% to the server.
 write_groups([], State) ->
     {noreply, State};
-write_groups([{Last, Batches} | Groups], State = #state{server = Server, mod = Mod, storage = Storage0}) ->
-    try peace_storage:write(Mod, merge(Batches), Storage0) of
-        {ok, Storage} ->
-            Server ! {written, self(), Last},
-            write_groups(Groups, State#state{storage = Storage});
+write_groups([{LastSeq, Batches} | Groups], State) ->
+    #state{server = Server, mod = Mod, storage = Storage} = State,
+    try peace_storage:write(Mod, merge(Batches), Storage) of
+        {ok, WrittenStorage} ->
+            Server ! {written, self(), LastSeq},
+            write_groups(Groups, State#state{storage = WrittenStorage});
         {error, Reason} ->
             {stop, {shutdown, {storage_failed, Reason}}, State}
     catch
@@ -179,47 +199,39 @@ write_groups([{Last, Batches} | Groups], State = #state{server = Server, mod = M
             {stop, {shutdown, {storage_failed, {Class, Reason, Stack}}}, State}
     end.
 
-%% Handles the result of one step of a snapshot. Before the next step, this
-%% function performs the writes that are in the mailbox.
-snapshot_step({done, Storage}, State = #state{server = Server}) ->
-    Server ! {snapshot_written, self()},
-    {noreply, State#state{storage = Storage}};
-snapshot_step({more, Storage}, State0 = #state{mod = Mod}) ->
-    case write_groups(drain([]), State0#state{storage = Storage}) of
-        {noreply, State} -> snapshot_step(catch peace_storage:snapshot_continue(Mod, State#state.storage), State);
-        Stop -> Stop
-    end;
-snapshot_step({error, Reason}, State) ->
-    {stop, {shutdown, {storage_failed, Reason}}, State};
-snapshot_step({'EXIT', Reason}, State) ->
-    {stop, {shutdown, {storage_failed, Reason}}, State}.
-
 %% Takes from the mailbox the writes that are already there, and divides
 %% them into groups. The pattern is the message format of a `gen_server'
 %% cast. Each group holds the highest sequence number of the group and the
-%% batches of the group, and both the groups and the batches are returned
-%% in the order in which they were sent.
+%% batches of the group. The groups and the batches are returned in the
+%% order in which they were sent.
 %%
+%% `ReversedGroups' holds the groups that were taken so far. The groups and
+%% the batches of each group are in reverse order.
+take_writes(ReversedGroups) ->
+    receive
+        {'$gen_cast', {write, Seq, Batch}} ->
+            take_writes(add_write(Seq, Batch, ReversedGroups))
+    after 0 ->
+        groups_in_sent_order(ReversedGroups, [])
+    end.
+
 %% A batch with a snapshot is a group of its own. `peace_core' guarantees
 %% that every index under a snapshot was written as decided by an earlier
 %% write. A merge of the snapshot with the earlier write would remove those
 %% entries from the write.
-drain(Groups) ->
-    receive
-        {'$gen_cast', {write, Seq, Batch}} ->
-            case {Batch, Groups} of
-                {#{snapshot := _}, _} ->
-                    drain([{Seq, [Batch]} | Groups]);
-                {_, [{_Last, [#{snapshot := _}]} | _]} ->
-                    drain([{Seq, [Batch]} | Groups]);
-                {_, [{_Last, Batches} | Rest]} ->
-                    drain([{Seq, [Batch | Batches]} | Rest]);
-                {_, []} ->
-                    drain([{Seq, [Batch]}])
-            end
-    after 0 ->
-        lists:reverse([{Last, lists:reverse(Batches)} || {Last, Batches} <- Groups])
-    end.
+add_write(Seq, Batch = #{snapshot := _}, ReversedGroups) ->
+    [{Seq, [Batch]} | ReversedGroups];
+add_write(Seq, Batch, ReversedGroups = [{_LastSeq, [#{snapshot := _}]} | _Earlier]) ->
+    [{Seq, [Batch]} | ReversedGroups];
+add_write(Seq, Batch, [{_LastSeq, Batches} | Earlier]) ->
+    [{Seq, [Batch | Batches]} | Earlier];
+add_write(Seq, Batch, []) ->
+    [{Seq, [Batch]}].
+
+groups_in_sent_order([], Groups) ->
+    Groups;
+groups_in_sent_order([{LastSeq, ReversedBatches} | Earlier], Groups) ->
+    groups_in_sent_order(Earlier, [{LastSeq, lists:reverse(ReversedBatches)} | Groups]).
 
 %% @doc Merges batches into one batch, in order.
 %%
@@ -233,27 +245,44 @@ drain(Groups) ->
 merge([Batch]) ->
     Batch;
 merge(Batches) ->
-    {Fields, Entries} = lists:foldl(
-        fun(Batch, {Fields0, Entries0}) ->
-            {
-                maps:merge(Fields0, maps:with([promised, meta, snapshot], Batch)),
-                lists:foldl(fun({I, Entry}, Acc) -> Acc#{I => Entry} end, Entries0, maps:get(entries, Batch, []))
-            }
-        end,
-        {#{}, #{}},
-        Batches
-    ),
-    Floor =
-        case Fields of
-            #{snapshot := {Index, _}} -> Index;
-            _ -> 0
-        end,
-    Merged =
-        case lists:sort([E || E = {I, _} <- maps:to_list(Entries), I > Floor]) of
-            [] -> Fields;
-            Kept -> Fields#{entries => Kept}
-        end,
-    case lists:all(fun(Batch) -> maps:get(sync, Batch, true) =:= false end, Batches) of
-        true -> Merged#{sync => false};
-        false -> Merged
+    Fields = merged_fields(Batches, #{}),
+    Entries = merged_entries(Batches, #{}),
+    Kept = entries_above(snapshot_index(Fields), Entries),
+    Merged = put_entries(Kept, Fields),
+    case all_defer_sync(Batches) of
+        true ->
+            Merged#{sync => false};
+        false ->
+            Merged
     end.
+
+merged_fields([], Fields) ->
+    Fields;
+merged_fields([Batch | Rest], Fields) ->
+    merged_fields(Rest, maps:merge(Fields, maps:with([promised, meta, snapshot], Batch))).
+
+merged_entries([], Entries) ->
+    Entries;
+merged_entries([Batch | Rest], Entries) ->
+    BatchEntries = maps:from_list(maps:get(entries, Batch, [])),
+    merged_entries(Rest, maps:merge(Entries, BatchEntries)).
+
+snapshot_index(#{snapshot := {Index, _Snapshot}}) ->
+    Index;
+snapshot_index(_Fields) ->
+    0.
+
+%% Returns the entries above `SnapshotIndex', in the order of the indexes.
+entries_above(SnapshotIndex, Entries) ->
+    IsAbove = fun(Index, _Entry) -> Index > SnapshotIndex end,
+    lists:sort(maps:to_list(maps:filter(IsAbove, Entries))).
+
+put_entries([], Fields) ->
+    Fields;
+put_entries(Entries, Fields) ->
+    Fields#{entries => Entries}.
+
+all_defer_sync([]) ->
+    true;
+all_defer_sync([Batch | Rest]) ->
+    maps:get(sync, Batch, true) =:= false andalso all_defer_sync(Rest).

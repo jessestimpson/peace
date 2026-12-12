@@ -33,7 +33,7 @@ run(Sender, Receiver0, [{offer, Id} | Msgs], Install) ->
     {Receiver, Sends} = peace_transfer:offered(?A, Id, 0, 0, Receiver0),
     run(Sender, Receiver, Msgs ++ [M || {send, ?A, M} <- Sends], Install);
 run(Sender, Receiver0, [{chunk, Id, Offset, Bin} | Msgs], Install0) ->
-    {Receiver, Sends, Install} = peace_transfer:chunk(?A, Id, Offset, Bin, 0, Receiver0),
+    {Receiver, Sends, Install} = peace_transfer:chunk(?A, {chunk, Id, Offset, Bin}, 0, Receiver0),
     run(Sender, Receiver, Msgs ++ [M || {send, ?A, M} <- Sends], first(Install0, Install));
 run(Sender0, Receiver, [{request, Id, Offset} | Msgs], Install) ->
     {Sender, Sends} = peace_transfer:request(?B, Id, Offset, Sender0),
@@ -110,14 +110,14 @@ receiver_replaces_transfer_test() ->
 damaged_chunk_test() ->
     {_, {offer, Id = {_Index, Size, _Crc}}} = sender(?B, 7, 1 bsl 20),
     {R1, _} = peace_transfer:offered(?A, Id, 0, 0, new(100)),
-    {R2, [], none} = peace_transfer:chunk(?A, Id, 0, binary:copy(<<0>>, Size), 0, R1),
+    {R2, [], none} = peace_transfer:chunk(?A, {chunk, Id, 0, binary:copy(<<0>>, Size)}, 0, R1),
     %% The receiver can start again.
     ?assertMatch({_, [{send, ?A, {request, Id, 0}}]}, peace_transfer:offered(?A, Id, 0, 0, R2)).
 
 unknown_messages_are_ignored_test() ->
     T = new(100),
     ?assertEqual({T, []}, peace_transfer:request(?B, {7, 10, 0}, 0, T)),
-    ?assertEqual({T, [], none}, peace_transfer:chunk(?A, {7, 10, 0}, 5, <<"x">>, 0, T)),
+    ?assertEqual({T, [], none}, peace_transfer:chunk(?A, {chunk, {7, 10, 0}, 5, <<"x">>}, 0, T)),
     ?assertEqual({T, []}, peace_transfer:encoded(7, [<<"x">>], 1, 0, T)),
     {Sender, {offer, Id}} = sender(?B, 7, 100),
     %% An offset that is not the start of a chunk.

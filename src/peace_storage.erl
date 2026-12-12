@@ -134,11 +134,16 @@
 %% An `{error, Reason}' result, or an exception, means that the backend
 %% cannot guarantee the data. `peace_server' then stops and is not
 %% restarted.
--callback open(peace:server_id(), Args :: term()) -> {ok, State :: term(), stored()} | {error, term()}.
--callback write(batch(), State :: term()) -> {ok, State :: term()} | {error, term()}.
--callback close(State :: term()) -> ok.
--callback snapshot_begin(batch(), State :: term()) -> {more | done, State :: term()} | {error, term()}.
--callback snapshot_continue(State :: term()) -> {more | done, State :: term()} | {error, term()}.
+-callback open(peace:server_id(), Args :: term()) ->
+    {ok, State :: term(), stored()} | {error, term()}.
+-callback write(batch(), State :: term()) ->
+    {ok, State :: term()} | {error, term()}.
+-callback close(State :: term()) ->
+    ok.
+-callback snapshot_begin(batch(), State :: term()) ->
+    {more | done, State :: term()} | {error, term()}.
+-callback snapshot_continue(State :: term()) ->
+    {more | done, State :: term()} | {error, term()}.
 -optional_callbacks([snapshot_begin/2, snapshot_continue/1]).
 
 -spec open(module(), peace:server_id(), term()) -> {ok, term(), stored()} | {error, term()}.
@@ -157,10 +162,15 @@ snapshot_begin(Mod, Batch, State) ->
         true ->
             Mod:snapshot_begin(Batch, State);
         false ->
-            case Mod:write(Batch, State) of
-                {ok, State1} -> {done, State1};
-                {error, Reason} -> {error, Reason}
-            end
+            snapshot_in_one_write(Mod, Batch, State)
+    end.
+
+snapshot_in_one_write(Mod, Batch, State) ->
+    case Mod:write(Batch, State) of
+        {ok, WrittenState} ->
+            {done, WrittenState};
+        {error, Reason} ->
+            {error, Reason}
     end.
 
 -spec snapshot_continue(module(), term()) -> {more | done, term()} | {error, term()}.

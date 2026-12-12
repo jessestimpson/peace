@@ -233,10 +233,6 @@
 %% hop takes a full call timeout.
 -define(MAX_HOPS, 5).
 
-%% ---------------------------------------------------------------------------
-%% Starting and stopping
-%% ---------------------------------------------------------------------------
-
 %% @doc Starts one server on each node and forms a cluster of the servers.
 %%
 %% The `peace' application must be running on every node. Every server must
@@ -252,15 +248,42 @@ start_cluster(ServerIds, Machine, Opts) ->
     Quorum = maps:get(quorum, Opts, majority),
     case peace_quorum:validate(Quorum, ServerIds) of
         ok ->
-            Config = maps:remove(quorum, Opts),
-            Results = [{Id, start_on(Node, Config#{id => Id, machine => Machine})} || Id = {_Name, Node} <- ServerIds],
-            case [Id || {Id, Result} <- Results, Result =/= ok, Result =/= {error, already_started}] of
-                [] -> form_cluster(ServerIds, Quorum);
-                NotStarted -> {error, {not_started, NotStarted}}
-            end;
+            ServerConfig = (maps:remove(quorum, Opts))#{machine => Machine},
+            start_cluster_servers(ServerIds, ServerConfig, Quorum);
         {error, Reason} ->
             {error, {invalid_quorum, Reason}}
     end.
+
+start_cluster_servers(ServerIds, ServerConfig, Quorum) ->
+    StartResults = [
+        {ServerId, start_on(Node, ServerConfig#{id => ServerId})}
+     || ServerId = {_Name, Node} <- ServerIds
+    ],
+    case servers_not_started(StartResults, []) of
+        [] ->
+            form_cluster(ServerIds, Quorum);
+        NotStarted ->
+            {error, {not_started, NotStarted}}
+    end.
+
+start_on(Node, ServerConfig) when Node =:= node() ->
+    start_server(ServerConfig);
+start_on(Node, ServerConfig) ->
+    try
+        erpc:call(Node, ?MODULE, start_server, [ServerConfig])
+    catch
+        Class:Reason ->
+            {error, {Class, Reason}}
+    end.
+
+servers_not_started([], NotStarted) ->
+    lists:reverse(NotStarted);
+servers_not_started([{_ServerId, ok} | Rest], NotStarted) ->
+    servers_not_started(Rest, NotStarted);
+servers_not_started([{_ServerId, {error, already_started}} | Rest], NotStarted) ->
+    servers_not_started(Rest, NotStarted);
+servers_not_started([{ServerId, _StartError} | Rest], NotStarted) ->
+    servers_not_started(Rest, [ServerId | NotStarted]).
 
 %% @equiv form_cluster(ServerIds, Quorum, 5000)
 -spec form_cluster([server_id()], peace_quorum:spec()) ->
@@ -317,63 +340,90 @@ form_cluster(ServerIds, Quorum) ->
 -spec form_cluster(
     [server_id()],
     peace_quorum:spec(),
-    timeout() | #{timeout => timeout(), machine_state => peace_machine:state(), members => [member()]}
+    timeout()
+    | #{
+        timeout => timeout(),
+        machine_state => peace_machine:state(),
+        members => [member()]
+    }
 ) ->
     {ok, Formed :: [server_id()], NotFormed :: [server_id()]} | {error, term()}.
-form_cluster(ServerIds, Quorum, Opts) when is_map(Opts) ->
-    Form =
-        case Opts of
-            #{machine_state := MState} -> fun(New) -> {form, New, {machine_state, MState}} end;
-            #{} -> fun(New) -> {form, New} end
-        end,
-    Timeout = maps:get(timeout, Opts, ?DEFAULT_CALL_TIMEOUT_MS),
-    case Opts of
-        #{members := Members} ->
-            case peace_quorum:validate(Quorum, Members) of
-                ok -> store_configuration(ServerIds, Form({lists:usort(Members), Quorum}), Timeout);
-                {error, Reason} -> {error, {invalid_quorum, Reason}}
-            end;
-        #{} ->
-            form_cluster(ServerIds, Quorum, Timeout, Form)
+form_cluster(ServerIds, Quorum, Opts = #{members := Members}) ->
+    case peace_quorum:validate(Quorum, Members) of
+        ok ->
+            Configuration = {lists:usort(Members), Quorum},
+            store_configuration(ServerIds, form_request(Configuration, Opts), call_timeout(Opts));
+        {error, Reason} ->
+            {error, {invalid_quorum, Reason}}
     end;
+form_cluster(ServerIds, Quorum, Opts) when is_map(Opts) ->
+    form_cluster_of_running_servers(ServerIds, Quorum, Opts);
 form_cluster(ServerIds, Quorum, Timeout) ->
-    form_cluster(ServerIds, Quorum, Timeout, fun(New) -> {form, New} end).
+    form_cluster_of_running_servers(ServerIds, Quorum, #{timeout => Timeout}).
 
-form_cluster(ServerIds, Quorum, Timeout, Form) ->
-    Answers = [{Id, server_call(Id, identity, Timeout)} || Id <- ServerIds],
-    case [Id || {Id, Answer} <- Answers, element(1, Answer) =/= ok] of
+form_cluster_of_running_servers(ServerIds, Quorum, Opts) ->
+    Identities = [
+        {ServerId, server_call(ServerId, identity, call_timeout(Opts))}
+     || ServerId <- ServerIds
+    ],
+    case servers_not_running(Identities, []) of
         [] ->
-            Map = maps:from_list([{Id, Member} || {Id, {ok, Member, _Config}} <- Answers]),
-            Members = lists:usort(maps:values(Map)),
-            New = {Members, to_members(Quorum, Map)},
-            Other = [
-                Id
-             || {Id, {ok, _Member, Config}} <- Answers, Config =/= none, Config =/= {final, New}
-            ],
-            case {Other, peace_quorum:validate(element(2, New), Members)} of
-                {[], ok} ->
-                    store_configuration(ServerIds, Form(New), Timeout);
-                {[], {error, Reason}} ->
-                    {error, {invalid_quorum, Reason}};
-                _ ->
-                    {error, {already_formed, Other}}
-            end;
+            form_cluster_of_identities(ServerIds, Quorum, Opts, Identities);
         NotRunning ->
             {error, {not_running, NotRunning}}
     end.
 
-store_configuration(ServerIds, Request, Timeout) ->
-    Results = [{Id, server_call(Id, Request, Timeout)} || Id <- ServerIds],
-    case [Id || {Id, ok} <- Results] of
-        [] -> {error, {cluster_not_formed, Results}};
-        Formed -> {ok, Formed, ServerIds -- Formed}
+servers_not_running([], NotRunning) ->
+    lists:reverse(NotRunning);
+servers_not_running([{_ServerId, {ok, _Member, _ConfigInForce}} | Rest], NotRunning) ->
+    servers_not_running(Rest, NotRunning);
+servers_not_running([{ServerId, _NoIdentity} | Rest], NotRunning) ->
+    servers_not_running(Rest, [ServerId | NotRunning]).
+
+form_cluster_of_identities(ServerIds, Quorum, Opts, Identities) ->
+    MemberByServerId = maps:from_list([
+        {ServerId, Member}
+     || {ServerId, {ok, Member, _ConfigInForce}} <- Identities
+    ]),
+    Members = lists:usort(maps:values(MemberByServerId)),
+    QuorumOfMembers = quorum_of_members(Quorum, MemberByServerId),
+    Configuration = {Members, QuorumOfMembers},
+    case servers_with_another_configuration(Identities, Configuration) of
+        [] ->
+            store_valid_configuration(ServerIds, Configuration, Opts);
+        FormedOtherwise ->
+            {error, {already_formed, FormedOtherwise}}
     end.
 
-%% Replaces the addresses that a quorum system names with members.
-to_members({grid, Rows}, Map) when is_list(Rows) ->
-    {grid, [[maps:get(Id, Map, Id) || Id <- Row] || Row <- Rows, is_list(Row)]};
-to_members(Quorum, _Map) ->
-    Quorum.
+servers_with_another_configuration(Identities, Configuration) ->
+    [
+        ServerId
+     || {ServerId, {ok, _Member, ConfigInForce}} <- Identities,
+        ConfigInForce =/= none,
+        ConfigInForce =/= {final, Configuration}
+    ].
+
+store_valid_configuration(ServerIds, Configuration = {Members, Quorum}, Opts) ->
+    case peace_quorum:validate(Quorum, Members) of
+        ok ->
+            store_configuration(ServerIds, form_request(Configuration, Opts), call_timeout(Opts));
+        {error, Reason} ->
+            {error, {invalid_quorum, Reason}}
+    end.
+
+form_request(Configuration, #{machine_state := MachineState}) ->
+    {form, Configuration, {machine_state, MachineState}};
+form_request(Configuration, #{}) ->
+    {form, Configuration}.
+
+store_configuration(ServerIds, FormRequest, Timeout) ->
+    Results = [{ServerId, server_call(ServerId, FormRequest, Timeout)} || ServerId <- ServerIds],
+    case [ServerId || {ServerId, ok} <- Results] of
+        [] ->
+            {error, {cluster_not_formed, Results}};
+        Formed ->
+            {ok, Formed, ServerIds -- Formed}
+    end.
 
 %% @equiv replace_member(ServerOrServers, New, 5000)
 -spec replace_member(server_id() | [server_id()], server_id()) -> propose_ret().
@@ -411,17 +461,18 @@ replace_member(ServerOrServers, New) ->
 -spec replace_member(server_id() | [server_id()], server_id(), timeout()) -> propose_ret().
 replace_member(ServerOrServers, New, Timeout) ->
     case server_call(New, identity, Timeout) of
-        {ok, Member, _Config} ->
-            leader_call(servers(ServerOrServers), {replace, [Member]}, Timeout, ?MAX_HOPS, no_leader);
-        Other ->
-            Other
+        {ok, Member, _ConfigInForce} ->
+            leader_call(ServerOrServers, {replace, [Member]}, Timeout);
+        NoIdentity ->
+            NoIdentity
     end.
 
 %% @doc Returns the range of versions of the messages between servers and
 %% the format of stored data, for this version of peace. `message' is the
 %% latest message version and `message_min' is the earliest. See "Versions"
 %% in `peace_server'.
--spec versions() -> #{message := pos_integer(), message_min := pos_integer(), stored := pos_integer()}.
+-spec versions() ->
+    #{message := pos_integer(), message_min := pos_integer(), stored := pos_integer()}.
 versions() ->
     #{message => ?MSG_VERSION, message_min => ?MSG_VERSION_MIN, stored => ?STORED_FORMAT}.
 
@@ -450,15 +501,6 @@ activate(Server) ->
 activate(Server, Timeout) ->
     server_call(Server, activate, Timeout).
 
-start_on(Node, Config) when Node =:= node() ->
-    start_server(Config);
-start_on(Node, Config) ->
-    try
-        erpc:call(Node, ?MODULE, start_server, [Config])
-    catch
-        Class:Reason -> {error, {Class, Reason}}
-    end.
-
 %% @doc Starts a server on this node, under the `peace' application. This
 %% function also restarts a stopped server.
 %%
@@ -470,29 +512,31 @@ start_on(Node, Config) ->
 %%   `form_cluster/3', `change_members/4' or `replace_member/3'.</li>
 %% </ul>
 -spec start_server(server_config()) -> ok | {error, term()}.
-start_server(Config = #{id := {_Name, Node}}) when Node =:= node() ->
-    case peace_sup:start_server(Config) of
-        {ok, _Pid} -> ok;
-        {error, {already_started, _Pid}} -> {error, already_started};
-        {error, Reason} -> {error, Reason}
+start_server(ServerConfig = #{id := {_Name, Node}}) when Node =:= node() ->
+    case peace_sup:start_server(ServerConfig) of
+        {ok, _Pid} ->
+            ok;
+        {error, {already_started, _Pid}} ->
+            {error, already_started};
+        {error, Reason} ->
+            {error, Reason}
     end.
 
 -spec stop_server(server_id()) -> ok | {error, term()}.
 stop_server({Name, Node}) when Node =:= node() ->
     case whereis(Name) of
-        undefined -> {error, not_started};
-        Pid -> peace_sup:stop_server(Pid)
+        undefined ->
+            {error, not_started};
+        Pid ->
+            peace_sup:stop_server(Pid)
     end;
-stop_server(Id = {_Name, Node}) ->
+stop_server(ServerId = {_Name, Node}) ->
     try
-        erpc:call(Node, ?MODULE, stop_server, [Id])
+        erpc:call(Node, ?MODULE, stop_server, [ServerId])
     catch
-        Class:Reason -> {error, {Class, Reason}}
+        Class:Reason ->
+            {error, {Class, Reason}}
     end.
-
-%% ---------------------------------------------------------------------------
-%% Values and queries
-%% ---------------------------------------------------------------------------
 
 %% @equiv propose(ServerOrServers, Value, 5000)
 -spec propose(server_id() | [server_id()], peace_machine:value()) -> propose_ret().
@@ -567,19 +611,16 @@ propose(ServerOrServers, Value) ->
 -spec propose(server_id() | [server_id()], peace_machine:value(), timeout() | propose_opts()) ->
     propose_ret().
 propose(ServerOrServers, Value, Opts) when is_map(Opts) ->
-    Timeout = maps:get(timeout, Opts, ?DEFAULT_CALL_TIMEOUT_MS),
-    Request =
-        case Opts of
-            #{session := Session = {_ClientId, Seq}} when is_integer(Seq), Seq >= 1 ->
-                {value, Value, Session};
-            #{session := Bad} ->
-                error({badarg, {session, Bad}});
-            _ ->
-                {value, Value}
-        end,
-    leader_call(servers(ServerOrServers), Request, Timeout, ?MAX_HOPS, no_leader);
+    leader_call(ServerOrServers, value_request(Value, Opts), call_timeout(Opts));
 propose(ServerOrServers, Value, Timeout) ->
-    leader_call(servers(ServerOrServers), {value, Value}, Timeout, ?MAX_HOPS, no_leader).
+    leader_call(ServerOrServers, {value, Value}, Timeout).
+
+value_request(Value, #{session := Session = {_ClientId, Seq}}) when is_integer(Seq), Seq >= 1 ->
+    {value, Value, Session};
+value_request(_Value, #{session := InvalidSession}) ->
+    error({badarg, {session, InvalidSession}});
+value_request(Value, #{}) ->
+    {value, Value}.
 
 %% @doc Proposes a value without waiting for the result. `propose_async' is
 %% not a thesis term. The name is `propose/2' with the usual suffix. The
@@ -612,9 +653,10 @@ open_session(ServerOrServers) ->
 %%
 %% Several processes can use one session process. See `peace_session' for
 %% the options and the limitations.
--spec open_session(server_id() | [server_id()], peace_session:opts()) -> {ok, pid()} | {error, term()}.
+-spec open_session(server_id() | [server_id()], peace_session:opts()) ->
+    {ok, pid()} | {error, term()}.
 open_session(ServerOrServers, Opts) ->
-    peace_session:start_link(servers(ServerOrServers), Opts).
+    peace_session:start_link(server_list(ServerOrServers), Opts).
 
 %% @doc Stops a session process. Every value of the session that has no
 %% reply is answered `{error, session_closed}'. The outcome of such a value
@@ -675,10 +717,12 @@ consistent_query(ServerOrServers, Fun) ->
 %% query costs the same as a value. There is one exception. If the cluster
 %% has `read_lease_ms' set and the leader holds a lease, the query is
 %% answered immediately from the leader's state.
--spec consistent_query(server_id() | [server_id()], fun((peace_machine:state()) -> Result), timeout()) ->
+-spec consistent_query(
+    server_id() | [server_id()], fun((peace_machine:state()) -> Result), timeout()
+) ->
     {ok, Result, server_id()} | {error, term()} | {timeout, server_id()}.
 consistent_query(ServerOrServers, Fun, Timeout) when is_function(Fun, 1) ->
-    leader_call(servers(ServerOrServers), {consistent_query, Fun}, Timeout, ?MAX_HOPS, no_leader).
+    leader_call(ServerOrServers, {consistent_query, Fun}, Timeout).
 
 %% @equiv local_query(Server, Fun, 5000)
 -spec local_query(server_id(), fun((peace_machine:state()) -> Result)) ->
@@ -696,19 +740,24 @@ local_query(Server, Fun, Timeout) when is_function(Fun, 1) ->
 
 %% @equiv members(Server, 5000)
 -spec members(server_id()) ->
-    {ok, [server_id()], Leader :: server_id() | undefined} | {error, term()} | {timeout, server_id()}.
+    {ok, [server_id()], Leader :: server_id() | undefined}
+    | {error, term()}
+    | {timeout, server_id()}.
 members(Server) ->
     members(Server, ?DEFAULT_CALL_TIMEOUT_MS).
 
 %% @doc Returns the cluster's members and the leader, according to the
 %% current state of `Server'.
 -spec members(server_id(), timeout()) ->
-    {ok, [server_id()], Leader :: server_id() | undefined} | {error, term()} | {timeout, server_id()}.
+    {ok, [server_id()], Leader :: server_id() | undefined}
+    | {error, term()}
+    | {timeout, server_id()}.
 members(Server, Timeout) ->
     server_call(Server, members, Timeout).
 
 %% @equiv change_members(ServerOrServers, Members, Quorum, 5000)
--spec change_members(server_id() | [server_id()], [server_id()], peace_quorum:spec()) -> propose_ret().
+-spec change_members(server_id() | [server_id()], [server_id()], peace_quorum:spec()) ->
+    propose_ret().
 change_members(ServerOrServers, Members, Quorum) ->
     change_members(ServerOrServers, Members, Quorum, ?DEFAULT_CALL_TIMEOUT_MS).
 
@@ -736,9 +785,8 @@ change_members(ServerOrServers, Members, Quorum) ->
 %% and waits until it is told about the change. This function asks each
 %% server in `Members' that answers for its incarnation. An address whose
 %% server does not answer stands for the member that has that address. A
-%% server that is removed
-%% stops taking part and may then be stopped. If the leader is removed, the
-%% leader completes the change and then steps down.
+%% server that is removed stops taking part and may then be stopped. If the
+%% leader is removed, the leader completes the change and then steps down.
 %%
 %% The change survives a change of leader. `{error, leadership_lost}' and a
 %% timeout mean that the change may still complete. Call `members/1' to find
@@ -752,12 +800,22 @@ change_members(ServerOrServers, Members, Quorum) ->
 -spec change_members(server_id() | [server_id()], [server_id()], peace_quorum:spec(), timeout()) ->
     propose_ret().
 change_members(ServerOrServers, Members, Quorum, Timeout) when is_list(Members) ->
-    Map = maps:from_list([
-        {Id, Member}
-     || Id <- Members, {ok, Member, _Config} <- [server_call(Id, identity, Timeout)]
-    ]),
-    New = {[maps:get(Id, Map, Id) || Id <- Members], to_members(Quorum, Map)},
-    leader_call(servers(ServerOrServers), {reconfigure, New}, Timeout, ?MAX_HOPS, no_leader).
+    MemberByServerId = members_by_server_id(Members, Timeout, #{}),
+    Configuration = {
+        members_at(Members, MemberByServerId),
+        quorum_of_members(Quorum, MemberByServerId)
+    },
+    leader_call(ServerOrServers, {reconfigure, Configuration}, Timeout).
+
+members_by_server_id([], _Timeout, MemberByServerId) ->
+    MemberByServerId;
+members_by_server_id([ServerId | Rest], Timeout, MemberByServerId) ->
+    case server_call(ServerId, identity, Timeout) of
+        {ok, Member, _ConfigInForce} ->
+            members_by_server_id(Rest, Timeout, MemberByServerId#{ServerId => Member});
+        _NoIdentity ->
+            members_by_server_id(Rest, Timeout, MemberByServerId)
+    end.
 
 %% @doc Returns a map that describes the current view of one server. The map
 %% is intended for people and for tests.
@@ -775,12 +833,26 @@ overview(Server) ->
 trigger_election(Server) ->
     gen_server:cast(Server, trigger_election).
 
-%% ---------------------------------------------------------------------------
-%% Internals
-%% ---------------------------------------------------------------------------
+%% Replaces the addresses that a quorum system names with members.
+quorum_of_members({grid, Rows}, MemberByServerId) when is_list(Rows) ->
+    {grid, [members_at(Row, MemberByServerId) || Row <- Rows, is_list(Row)]};
+quorum_of_members(Quorum, _MemberByServerId) ->
+    Quorum.
 
-servers(Servers) when is_list(Servers) -> Servers;
-servers(Server) -> [Server].
+%% An address that has no member in the map stays an address.
+members_at(ServerIds, MemberByServerId) ->
+    [maps:get(ServerId, MemberByServerId, ServerId) || ServerId <- ServerIds].
+
+call_timeout(Opts) ->
+    maps:get(timeout, Opts, ?DEFAULT_CALL_TIMEOUT_MS).
+
+server_list(Servers) when is_list(Servers) ->
+    Servers;
+server_list(Server) ->
+    [Server].
+
+leader_call(ServerOrServers, Request, Timeout) ->
+    leader_call_in_order(server_list(ServerOrServers), Request, Timeout, ?MAX_HOPS, no_leader).
 
 %% Tries each server in order.
 %%   - If a server names a leader, the request is sent to that leader next.
@@ -788,29 +860,33 @@ servers(Server) -> [Server].
 %%     to the next server in the list.
 %%   - If the outcome of an answer is unknown, this function stops and
 %%     returns the answer. The caller decides whether to retry.
-leader_call([], _Request, _Timeout, _Hops, LastError) ->
+leader_call_in_order([], _Request, _Timeout, _Hops, LastError) ->
     {error, LastError};
-leader_call(_Servers, _Request, _Timeout, 0, _LastError) ->
+leader_call_in_order(_Servers, _Request, _Timeout, 0, _LastError) ->
     {error, too_many_redirects};
-leader_call([Server | Rest], Request, Timeout, Hops, _LastError) ->
+leader_call_in_order([Server | Rest], Request, Timeout, Hops, _LastError) ->
     case server_call(Server, Request, Timeout) of
         {error, {not_leader, undefined}} ->
-            leader_call(Rest, Request, Timeout, Hops, no_leader);
+            leader_call_in_order(Rest, Request, Timeout, Hops, no_leader);
         {error, {not_leader, Leader}} ->
-            leader_call([Leader | Rest -- [Leader]], Request, Timeout, Hops - 1, no_leader);
+            NextServers = [Leader | Rest -- [Leader]],
+            leader_call_in_order(NextServers, Request, Timeout, Hops - 1, no_leader);
         {error, noproc} ->
-            leader_call(Rest, Request, Timeout, Hops, noproc);
-        Other ->
-            Other
+            leader_call_in_order(Rest, Request, Timeout, Hops, noproc);
+        Answer ->
+            Answer
     end.
 
 server_call(Server, Request, Timeout) ->
     try
         gen_server:call(Server, Request, Timeout)
     catch
-        exit:{timeout, _} -> {timeout, Server};
-        exit:{noproc, _} -> {error, noproc};
+        exit:{timeout, _} ->
+            {timeout, Server};
+        exit:{noproc, _} ->
+            {error, noproc};
         %% The server stopped, or the connection to the server was lost. The
         %% request may have been delivered.
-        exit:{Reason, _} -> {error, {server_down, Reason}}
+        exit:{Reason, _} ->
+            {error, {server_down, Reason}}
     end.

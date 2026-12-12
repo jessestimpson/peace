@@ -14,14 +14,15 @@
 
 -export([conforms/3, open_and_close/2]).
 
--define(ID, {peace_storage_check, node()}).
+-define(SERVER_ID, {peace_storage_check, node()}).
+-define(ROUNDS, 6).
 
 %% @doc Opens the store in a separate process, closes it, and returns the
 %% data that the open recovered. A store that was never written to must
 %% return `#{entries => #{}}'.
 -spec open_and_close(module(), term()) -> peace_storage:stored().
 open_and_close(Mod, Args) ->
-    in_owner(Mod, Args, fun(_Mod, State) -> {State, close} end).
+    recovered_by_owner({Mod, Args}, [], close).
 
 %% @doc Runs 6 rounds of random writes that are determined by `Seed'.
 %% `Args' is the second argument of `open/2', and must name a store that
@@ -33,146 +34,184 @@ open_and_close(Mod, Args) ->
 %% that all the earlier owners wrote.
 -spec conforms(module(), term(), integer()) -> ok.
 conforms(Mod, Args, Seed) ->
-    _ = lists:foldl(
-        fun(_Round, {Model0, Rand0}) ->
-            {Raw, Rand1} = batches(Rand0),
-            Batches = lawful(Raw, Model0),
-            {Roll, Rand2} = rand:uniform_s(Rand1),
-            End =
-                case Roll < 0.5 of
-                    true -> close;
-                    false -> kill
-                end,
-            Recovered = in_owner(Mod, Args, fun(M, State0) ->
-                State = lists:foldl(
-                    fun(Batch, S0) ->
-                        {ok, S1} = peace_storage:write(M, Batch, S0),
-                        S1
-                    end,
-                    State0,
-                    Batches
-                ),
-                {State, End}
-            end),
-            Recovered =:= Model0 orelse error({recovered_differs, #{seed => Seed, expected => Model0, recovered => Recovered}}),
-            {lists:foldl(fun apply_batch/2, Model0, Batches), Rand2}
-        end,
-        {#{entries => #{}}, rand:seed_s(exsss, Seed)},
-        lists:seq(1, 6)
-    ),
-    ok.
+    Model = #{entries => #{}},
+    check_rounds(?ROUNDS, {Mod, Args}, Seed, Model, rand:seed_s(exsss, Seed)).
 
-%% Does the following:
-%%   1. Opens the store in a separate process, as a server does.
-%%   2. Runs `Fun' on the store.
-%%   3. Ends that process in the way that the result of `Fun' requests.
-%% Returns the data that the open recovered.
-in_owner(Mod, Args, Fun) ->
-    Self = self(),
-    {Pid, Ref} = spawn_monitor(fun() ->
-        {ok, State0, Stored} = peace_storage:open(Mod, ?ID, Args),
-        Self ! {recovered, self(), Stored},
-        case Fun(Mod, State0) of
-            {State, close} ->
-                ok = peace_storage:close(Mod, State);
-            {_State, kill} ->
-                Self ! {written, self()},
-                receive
-                    never -> ok
-                end
-        end
-    end),
-    Stored =
-        receive
-            {recovered, Pid, S} -> S;
-            {'DOWN', Ref, process, Pid, Reason} -> error({owner_died, Reason})
-        end,
-    receive
-        {written, Pid} ->
-            exit(Pid, kill),
-            receive
-                {'DOWN', Ref, process, Pid, killed} -> ok
-            end;
-        {'DOWN', Ref, process, Pid, normal} ->
-            ok;
-        {'DOWN', Ref, process, Pid, Reason1} ->
-            error({owner_died, Reason1})
-    end,
-    Stored.
+%% `Model' is the data that the earlier rounds wrote.
+check_rounds(0, _Storage, _Seed, _Model, _Rand) ->
+    ok;
+check_rounds(Rounds, Storage, Seed, Model, Rand) ->
+    {RandomBatches, RandAfterBatches} = random_batches(Rand),
+    Batches = lawful_batches(RandomBatches, Model, []),
+    {Roll, NextRand} = rand:uniform_s(RandAfterBatches),
+    Recovered = recovered_by_owner(Storage, Batches, owner_end(Roll)),
+    ok = check_recovered(Recovered, Model, Seed),
+    check_rounds(Rounds - 1, Storage, Seed, apply_batches(Batches, Model), NextRand).
 
-%% Removes from the batches the writes that `peace_core' never makes:
-%%   - an entry at or below the snapshot
-%%   - a snapshot that is not newer than the snapshot that is already stored
-lawful([], _Model) ->
-    [];
-lawful([Batch0 | Rest], Model) ->
-    {Floor, _} = maps:get(snapshot, Model, {0, none}),
-    Batch1 =
-        case Batch0 of
-            #{snapshot := {Index, _}} when Index =< Floor -> maps:remove(snapshot, Batch0);
-            _ -> Batch0
-        end,
-    {Floor1, _} = maps:get(snapshot, Batch1, {Floor, none}),
-    Batch =
-        case Batch1 of
-            #{entries := Entries} -> Batch1#{entries := [E || E = {I, _} <- Entries, I > Floor1]};
-            _ -> Batch1
-        end,
-    [Batch | lawful(Rest, apply_batch(Batch, Model))].
+random_batches(Rand) ->
+    {Count, NextRand} = rand:uniform_s(8, Rand),
+    random_batches(Count, NextRand, []).
 
-batches(Rand0) ->
-    {N, Rand1} = rand:uniform_s(8, Rand0),
-    lists:mapfoldl(fun(_, R) -> batch(R) end, Rand1, lists:seq(1, N)).
+random_batches(0, Rand, Batches) ->
+    {lists:reverse(Batches), Rand};
+random_batches(Count, Rand, Batches) ->
+    {Batch, NextRand} = random_batch(Rand),
+    random_batches(Count - 1, NextRand, [Batch | Batches]).
 
 %% Generates one random batch. The batch contains one of the following:
 %%   - a promise
 %%   - entries
 %%   - a promise and entries
 %%   - neither a promise nor entries
-%%   - a snapshot
+%%   - a snapshot, with only the entries above the snapshot
 %%   - a `meta'
 %% The batches use few indexes. Entries are therefore overwritten, as an
 %% acceptor overwrites entries, and dropped.
-batch(Rand0) ->
-    {Kind, Rand1} = rand:uniform_s(6, Rand0),
-    {Round, Rand2} = rand:uniform_s(50, Rand1),
-    {Count, Rand3} = rand:uniform_s(5, Rand2),
-    {Entries, Rand4} = lists:mapfoldl(
-        fun(_, R0) ->
-            {I, R1} = rand:uniform_s(12, R0),
-            {Decided, R2} = rand:uniform_s(3, R1),
-            Epoch =
-                case Decided of
-                    1 -> learned;
-                    _ -> {Round, ?ID}
-                end,
-            {{I, {Epoch, {'$usr', {{Round, ?ID}, I}, {put, I, Round}}}}, R2}
-        end,
-        Rand3,
-        lists:seq(1, Count)
-    ),
-    %% A batch has one write per index. peace never sends two writes for
-    %% one index in a batch.
-    Unique = maps:to_list(maps:from_list(Entries)),
-    Batch =
-        case Kind of
-            1 -> #{promised => {Round, ?ID}};
-            2 -> #{entries => Unique};
-            3 -> #{promised => {Round, ?ID}, entries => Unique};
-            4 -> #{};
-            %% A snapshot, together with only the entries above the snapshot.
-            5 -> #{snapshot => {Count, {{state, Round}, #{}}}, entries => [E || E = {I, _} <- Unique, I > Count]};
-            6 -> #{meta => #{node => node(), incarnation => <<Round:128>>}}
-        end,
-    {Batch, Rand4}.
+random_batch(Rand) ->
+    {Kind, RandAfterKind} = rand:uniform_s(6, Rand),
+    {Round, RandAfterRound} = rand:uniform_s(50, RandAfterKind),
+    {Count, RandAfterCount} = rand:uniform_s(5, RandAfterRound),
+    {Entries, NextRand} = random_entries(Count, Round, RandAfterCount, #{}),
+    {batch_of_kind(Kind, Round, Count, Entries), NextRand}.
+
+%% `Entries' is a map, so the result has one write for each index. peace
+%% never sends two writes for one index in a batch.
+random_entries(0, _Round, Rand, Entries) ->
+    {maps:to_list(Entries), Rand};
+random_entries(Count, Round, Rand, Entries) ->
+    {Index, RandAfterIndex} = rand:uniform_s(12, Rand),
+    {Decided, NextRand} = rand:uniform_s(3, RandAfterIndex),
+    Value = {'$usr', {{Round, ?SERVER_ID}, Index}, {put, Index, Round}},
+    Entry = {entry_epoch(Decided, Round), Value},
+    random_entries(Count - 1, Round, NextRand, Entries#{Index => Entry}).
+
+entry_epoch(1, _Round) ->
+    learned;
+entry_epoch(_Decided, Round) ->
+    {Round, ?SERVER_ID}.
+
+batch_of_kind(1, Round, _Count, _Entries) ->
+    #{promised => {Round, ?SERVER_ID}};
+batch_of_kind(2, _Round, _Count, Entries) ->
+    #{entries => Entries};
+batch_of_kind(3, Round, _Count, Entries) ->
+    #{promised => {Round, ?SERVER_ID}, entries => Entries};
+batch_of_kind(4, _Round, _Count, _Entries) ->
+    #{};
+batch_of_kind(5, Round, Count, Entries) ->
+    #{
+        snapshot => {Count, {{state, Round}, #{}}},
+        entries => [Entry || Entry = {Index, _} <- Entries, Index > Count]
+    };
+batch_of_kind(6, Round, _Count, _Entries) ->
+    #{meta => #{node => node(), incarnation => <<Round:128>>}}.
+
+%% Removes from the batches the writes that `peace_core' never makes:
+%%   - an entry at or below the snapshot
+%%   - a snapshot that is not newer than the snapshot that is already stored
+lawful_batches([], _Model, Lawful) ->
+    lists:reverse(Lawful);
+lawful_batches([RandomBatch | Rest], Model, Lawful) ->
+    StoredIndex = snapshot_index(Model, 0),
+    Batch = remove_old_snapshot(RandomBatch, StoredIndex),
+    LawfulBatch = remove_covered_entries(Batch, snapshot_index(Batch, StoredIndex)),
+    lawful_batches(Rest, apply_batch(LawfulBatch, Model), [LawfulBatch | Lawful]).
+
+remove_old_snapshot(Batch = #{snapshot := {Index, _Snapshot}}, StoredIndex)
+  when Index =< StoredIndex ->
+    maps:remove(snapshot, Batch);
+remove_old_snapshot(Batch, _StoredIndex) ->
+    Batch.
+
+remove_covered_entries(Batch = #{entries := Entries}, SnapshotIndex) ->
+    Batch#{entries := [Entry || Entry = {Index, _} <- Entries, Index > SnapshotIndex]};
+remove_covered_entries(Batch, _SnapshotIndex) ->
+    Batch.
+
+owner_end(Roll) when Roll < 0.5 ->
+    close;
+owner_end(_Roll) ->
+    kill.
+
+%% Does the following:
+%%   1. Opens the store in a separate process, as a server does.
+%%   2. Writes `Batches' to the store.
+%%   3. Ends that process in the way that `End' requests.
+%% Returns the data that the open recovered.
+recovered_by_owner(Storage, Batches, End) ->
+    Checker = self(),
+    {Owner, Monitor} = spawn_monitor(fun() -> own_store(Checker, Storage, Batches, End) end),
+    Recovered = await_recovered(Owner, Monitor),
+    ok = await_owner_end(Owner, Monitor),
+    Recovered.
+
+own_store(Checker, {Mod, Args}, Batches, End) ->
+    {ok, Opened, Stored} = peace_storage:open(Mod, ?SERVER_ID, Args),
+    Checker ! {recovered, self(), Stored},
+    Written = write_batches(Mod, Batches, Opened),
+    end_owner(End, Checker, Mod, Written).
+
+write_batches(_Mod, [], State) ->
+    State;
+write_batches(Mod, [Batch | Rest], State) ->
+    {ok, Written} = peace_storage:write(Mod, Batch, State),
+    write_batches(Mod, Rest, Written).
+
+%% An owner that must be killed tells the checker that the writes have
+%% returned, and then waits for the kill.
+end_owner(close, _Checker, Mod, State) ->
+    ok = peace_storage:close(Mod, State);
+end_owner(kill, Checker, _Mod, _State) ->
+    Checker ! {written, self()},
+    receive
+        never ->
+            ok
+    end.
+
+await_recovered(Owner, Monitor) ->
+    receive
+        {recovered, Owner, Stored} ->
+            Stored;
+        {'DOWN', Monitor, process, Owner, Reason} ->
+            error({owner_died, Reason})
+    end.
+
+await_owner_end(Owner, Monitor) ->
+    receive
+        {written, Owner} ->
+            exit(Owner, kill),
+            receive
+                {'DOWN', Monitor, process, Owner, killed} ->
+                    ok
+            end;
+        {'DOWN', Monitor, process, Owner, normal} ->
+            ok;
+        {'DOWN', Monitor, process, Owner, Reason} ->
+            error({owner_died, Reason})
+    end.
+
+check_recovered(Recovered, Model, Seed) ->
+    case Recovered =:= Model of
+        true ->
+            ok;
+        false ->
+            error({recovered_differs, #{seed => Seed, expected => Model, recovered => Recovered}})
+    end.
+
+apply_batches([], Model) ->
+    Model;
+apply_batches([Batch | Rest], Model) ->
+    apply_batches(Rest, apply_batch(Batch, Model)).
 
 apply_batch(Batch, Model = #{entries := Entries}) ->
-    Model1 =
-        case Batch of
-            #{promised := Epoch} -> Model#{promised => Epoch};
-            _ -> Model
-        end,
-    Model2 = maps:merge(Model1, maps:with([snapshot, meta], Batch)),
-    {Floor, _} = maps:get(snapshot, Model2, {0, none}),
-    Merged = maps:merge(Entries, maps:from_list(maps:get(entries, Batch, []))),
-    Model2#{entries := maps:filter(fun(I, _) -> I > Floor end, Merged)}.
+    Updated = maps:merge(Model, maps:with([promised, snapshot, meta], Batch)),
+    SnapshotIndex = snapshot_index(Updated, 0),
+    Written = maps:merge(Entries, maps:from_list(maps:get(entries, Batch, []))),
+    Updated#{entries := maps:filter(fun(Index, _Entry) -> Index > SnapshotIndex end, Written)}.
+
+%% Returns the index of the snapshot of a batch or of a model, and
+%% `Default' when there is no snapshot.
+snapshot_index(#{snapshot := {Index, _Snapshot}}, _Default) ->
+    Index;
+snapshot_index(_NoSnapshot, Default) ->
+    Default.

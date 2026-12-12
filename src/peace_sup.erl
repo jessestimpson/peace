@@ -23,16 +23,16 @@ start_server(Config) ->
     supervisor:start_child(?MODULE, [Config]).
 
 -spec stop_server(pid()) -> ok | {error, term()}.
-stop_server(Pid) ->
-    supervisor:terminate_child(?MODULE, Pid).
+stop_server(Server) ->
+    supervisor:terminate_child(?MODULE, Server).
 
 init([]) ->
     SupFlags = #{strategy => simple_one_for_one, intensity => 5, period => 10},
-    Child = #{
+    ServerSpec = #{
         id => peace_server,
         start => {peace_server, start_link, []},
         restart => transient,
         shutdown => 5000,
         type => worker
     },
-    {ok, {SupFlags, [Child]}}.
+    {ok, {SupFlags, [ServerSpec]}}.

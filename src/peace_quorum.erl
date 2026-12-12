@@ -89,18 +89,24 @@
 %% incarnations are known.
 -type id() :: peace:member() | peace:server_id().
 
+%% In `{counting, PhaseOneSize, PhaseTwoSize}', `PhaseOneSize' is `Q1' and
+%% `PhaseTwoSize' is `Q2' of the module documentation.
 -type spec() ::
     majority
-    | {counting, Q1 :: pos_integer(), Q2 :: pos_integer()}
+    | {counting, PhaseOneSize :: pos_integer(), PhaseTwoSize :: pos_integer()}
     | {grid, Rows :: [[id()]]}
     | {module, module(), Arg :: term()}.
 
 %% The callbacks for a custom quorum system. Both callbacks must be monotone:
 %% a superset of a quorum is a quorum. `Set' is always a duplicate-free
 %% subset of `Members'.
--callback is_phase_one_quorum(Arg :: term(), Members :: [peace:member()], Set :: [peace:member()]) ->
+-callback is_phase_one_quorum(
+    Arg :: term(), Members :: [peace:member()], Set :: [peace:member()]
+) ->
     boolean().
--callback is_phase_two_quorum(Arg :: term(), Members :: [peace:member()], Set :: [peace:member()]) ->
+-callback is_phase_two_quorum(
+    Arg :: term(), Members :: [peace:member()], Set :: [peace:member()]
+) ->
     boolean().
 
 %% Above this many members, exhaustive validation is too expensive. The
@@ -111,25 +117,45 @@
 %% become leader.
 -spec is_phase_one_quorum(spec(), [peace:member()], [peace:member()]) -> boolean().
 is_phase_one_quorum(majority, Members, Set) ->
-    2 * count(Members, Set) > length(Members);
-is_phase_one_quorum({counting, Q1, _Q2}, Members, Set) ->
-    count(Members, Set) >= Q1;
+    2 * count_members(Members, Set) > length(Members);
+is_phase_one_quorum({counting, PhaseOneSize, _PhaseTwoSize}, Members, Set) ->
+    count_members(Members, Set) >= PhaseOneSize;
 is_phase_one_quorum({grid, Rows}, _Members, Set) ->
-    lists:all(fun(Row) -> lists:any(fun(M) -> lists:member(M, Set) end, Row) end, Rows);
+    has_member_of_every_row(Rows, Set);
 is_phase_one_quorum({module, Mod, Arg}, Members, Set) ->
-    Mod:is_phase_one_quorum(Arg, Members, members_of(Members, Set)).
+    Mod:is_phase_one_quorum(Arg, Members, members_in_set(Members, Set)).
+
+has_member_of_every_row([], _Set) ->
+    true;
+has_member_of_every_row([Row | Rest], Set) ->
+    has_member_of_row(Row, Set) andalso has_member_of_every_row(Rest, Set).
+
+has_member_of_row([], _Set) ->
+    false;
+has_member_of_row([Member | Rest], Set) ->
+    lists:member(Member, Set) orelse has_member_of_row(Rest, Set).
 
 %% @doc Returns whether acceptances from the members of `Set' are enough for
 %% a value to be decided.
 -spec is_phase_two_quorum(spec(), [peace:member()], [peace:member()]) -> boolean().
 is_phase_two_quorum(majority, Members, Set) ->
-    2 * count(Members, Set) > length(Members);
-is_phase_two_quorum({counting, _Q1, Q2}, Members, Set) ->
-    count(Members, Set) >= Q2;
+    2 * count_members(Members, Set) > length(Members);
+is_phase_two_quorum({counting, _PhaseOneSize, PhaseTwoSize}, Members, Set) ->
+    count_members(Members, Set) >= PhaseTwoSize;
 is_phase_two_quorum({grid, Rows}, _Members, Set) ->
-    lists:any(fun(Row) -> lists:all(fun(M) -> lists:member(M, Set) end, Row) end, Rows);
+    has_every_member_of_one_row(Rows, Set);
 is_phase_two_quorum({module, Mod, Arg}, Members, Set) ->
-    Mod:is_phase_two_quorum(Arg, Members, members_of(Members, Set)).
+    Mod:is_phase_two_quorum(Arg, Members, members_in_set(Members, Set)).
+
+has_every_member_of_one_row([], _Set) ->
+    false;
+has_every_member_of_one_row([Row | Rest], Set) ->
+    has_every_member_of_row(Row, Set) orelse has_every_member_of_one_row(Rest, Set).
+
+has_every_member_of_row([], _Set) ->
+    true;
+has_every_member_of_row([Member | Rest], Set) ->
+    lists:member(Member, Set) andalso has_every_member_of_row(Rest, Set).
 
 %% @doc Checks that a quorum system is well formed, is safe, and can make
 %% progress when every member is up.
@@ -139,106 +165,130 @@ validate(Spec, Members) ->
         false ->
             {error, {invalid_members, Members}};
         true ->
-            case shape(Spec, Members) of
-                ok -> intersects(Spec, Members);
-                Error -> Error
-            end
+            validate_spec(Spec, Members)
     end.
 
-%% ---------------------------------------------------------------------------
-%% Internals
-%% ---------------------------------------------------------------------------
+validate_spec(Spec, Members) ->
+    maybe
+        ok ?= check_shape(Spec, Members),
+        check_intersection(Spec, Members)
+    end.
 
-shape(majority, _Members) ->
+check_shape(majority, _Members) ->
     ok;
-shape({counting, Q1, Q2}, Members) when is_integer(Q1), is_integer(Q2) ->
-    N = length(Members),
-    case Q1 >= 1 andalso Q2 >= 1 andalso Q1 =< N andalso Q2 =< N of
-        true -> ok;
-        false -> {error, {quorum_size_out_of_range, {counting, Q1, Q2}, N}}
-    end;
-shape({grid, Rows}, Members) when is_list(Rows) ->
-    Flat = lists:append(Rows),
+check_shape({counting, PhaseOneSize, PhaseTwoSize}, Members) when
+    is_integer(PhaseOneSize), is_integer(PhaseTwoSize)
+->
+    MemberCount = length(Members),
     case
-        Rows =/= [] andalso
-            lists:all(fun(R) -> R =/= [] end, Rows) andalso
-            lists:sort(Flat) =:= lists:sort(Members)
+        PhaseOneSize >= 1 andalso PhaseTwoSize >= 1 andalso
+            PhaseOneSize =< MemberCount andalso PhaseTwoSize =< MemberCount
     of
-        true -> ok;
-        false -> {error, {grid_rows_must_partition_members, Rows}}
+        true ->
+            ok;
+        false ->
+            Spec = {counting, PhaseOneSize, PhaseTwoSize},
+            {error, {quorum_size_out_of_range, Spec, MemberCount}}
     end;
-shape({module, Mod, _Arg}, _Members) when is_atom(Mod) ->
-    case code:ensure_loaded(Mod) of
-        {module, Mod} ->
-            case
-                erlang:function_exported(Mod, is_phase_one_quorum, 3) andalso
-                    erlang:function_exported(Mod, is_phase_two_quorum, 3)
-            of
-                true -> ok;
-                false -> {error, {not_a_quorum_module, Mod}}
-            end;
-        _ ->
+check_shape({grid, Rows}, Members) when is_list(Rows) ->
+    case rows_partition_members(Rows, Members) of
+        true ->
+            ok;
+        false ->
+            {error, {grid_rows_must_partition_members, Rows}}
+    end;
+check_shape({module, Mod, _Arg}, _Members) when is_atom(Mod) ->
+    case is_quorum_module(Mod) of
+        true ->
+            ok;
+        false ->
             {error, {not_a_quorum_module, Mod}}
     end;
-shape(Spec, _Members) ->
+check_shape(Spec, _Members) ->
     {error, {unknown_quorum_spec, Spec}}.
 
-intersects(Spec, Members) ->
+rows_partition_members(Rows, Members) ->
+    MembersOfRows = lists:append(Rows),
+    Rows =/= [] andalso
+        lists:all(fun(Row) -> Row =/= [] end, Rows) andalso
+        lists:sort(MembersOfRows) =:= lists:sort(Members).
+
+is_quorum_module(Mod) ->
+    code:ensure_loaded(Mod) =:= {module, Mod} andalso
+        erlang:function_exported(Mod, is_phase_one_quorum, 3) andalso
+        erlang:function_exported(Mod, is_phase_two_quorum, 3).
+
+check_intersection(Spec, Members) ->
     case
         is_phase_one_quorum(Spec, Members, Members) andalso
             is_phase_two_quorum(Spec, Members, Members)
     of
         false ->
             {error, {quorum_unreachable, Spec}};
-        true when length(Members) =< ?EXHAUSTIVE_MAX ->
-            exhaustive(Spec, Members);
         true ->
-            arithmetic(Spec, Members)
+            check_no_disjoint_quorums(Spec, Members)
     end.
+
+check_no_disjoint_quorums(Spec, Members) when length(Members) =< ?EXHAUSTIVE_MAX ->
+    check_every_subset(Spec, Members);
+check_no_disjoint_quorums(Spec, Members) ->
+    check_by_arithmetic(Spec, Members).
 
 %% For a monotone quorum system, these two statements are equivalent:
 %%   - Some phase-one quorum does not intersect some phase-two quorum.
 %%   - Some set is a phase-one quorum and the complement of that set is a
 %%     phase-two quorum.
 %% This function checks the second statement. The second statement needs
-%% 2^N checks. The first statement would need 4^N checks.
-exhaustive(Spec, Members) ->
-    N = length(Members),
-    exhaustive(Spec, Members, 0, 1 bsl N).
+%% 2^N checks for N members. The first statement would need 4^N checks.
+%%
+%% A subset is a bit mask. Bit `K' of the mask is set when the subset holds
+%% member `K' of `Members'.
+check_every_subset(Spec, Members) ->
+    SubsetCount = 1 bsl length(Members),
+    check_subsets_from(0, SubsetCount, Spec, Members).
 
-exhaustive(_Spec, _Members, Mask, Mask) ->
+check_subsets_from(Mask, SubsetCount, _Spec, _Members) when Mask =:= SubsetCount ->
     ok;
-exhaustive(Spec, Members, Mask, End) ->
-    {In, Out} = split(Members, Mask, [], []),
-    case is_phase_one_quorum(Spec, Members, In) andalso is_phase_two_quorum(Spec, Members, Out) of
-        true -> {error, {quorums_do_not_intersect, #{phase_one => In, phase_two => Out}}};
-        false -> exhaustive(Spec, Members, Mask + 1, End)
+check_subsets_from(Mask, SubsetCount, Spec, Members) ->
+    {Subset, Complement} = split_by_mask(Members, Mask, [], []),
+    case
+        is_phase_one_quorum(Spec, Members, Subset) andalso
+            is_phase_two_quorum(Spec, Members, Complement)
+    of
+        true ->
+            Disjoint = #{phase_one => Subset, phase_two => Complement},
+            {error, {quorums_do_not_intersect, Disjoint}};
+        false ->
+            check_subsets_from(Mask + 1, SubsetCount, Spec, Members)
     end.
 
-split([], _Mask, In, Out) ->
-    {lists:reverse(In), lists:reverse(Out)};
-split([M | Rest], Mask, In, Out) when Mask band 1 =:= 1 ->
-    split(Rest, Mask bsr 1, [M | In], Out);
-split([M | Rest], Mask, In, Out) ->
-    split(Rest, Mask bsr 1, In, [M | Out]).
+split_by_mask([], _Mask, Subset, Complement) ->
+    {lists:reverse(Subset), lists:reverse(Complement)};
+split_by_mask([Member | Rest], Mask, Subset, Complement) when Mask band 1 =:= 1 ->
+    split_by_mask(Rest, Mask bsr 1, [Member | Subset], Complement);
+split_by_mask([Member | Rest], Mask, Subset, Complement) ->
+    split_by_mask(Rest, Mask bsr 1, Subset, [Member | Complement]).
 
-arithmetic(majority, _Members) ->
+check_by_arithmetic(majority, _Members) ->
     ok;
-arithmetic({counting, Q1, Q2}, Members) ->
-    case Q1 + Q2 > length(Members) of
-        true -> ok;
-        false -> {error, {quorums_do_not_intersect, {counting, Q1, Q2}}}
+check_by_arithmetic({counting, PhaseOneSize, PhaseTwoSize}, Members) ->
+    case PhaseOneSize + PhaseTwoSize > length(Members) of
+        true ->
+            ok;
+        false ->
+            {error, {quorums_do_not_intersect, {counting, PhaseOneSize, PhaseTwoSize}}}
     end;
-arithmetic({grid, _Rows}, _Members) ->
+check_by_arithmetic({grid, _Rows}, _Members) ->
     %% A set with one member from every row always intersects any whole row.
     ok;
-arithmetic({module, _Mod, _Arg}, _Members) ->
+check_by_arithmetic({module, _Mod, _Arg}, _Members) ->
     %% The cluster is too large to enumerate. The custom module is assumed
     %% to be correct and is not checked.
     ok.
 
-count(Members, Set) ->
-    length(members_of(Members, Set)).
+count_members(Members, Set) ->
+    length(members_in_set(Members, Set)).
 
-members_of(Members, Set) ->
-    [M || M <- lists:usort(Set), lists:member(M, Members)].
+%% Returns the members of `Members' that `Set' holds, without duplicates.
+members_in_set(Members, Set) ->
+    [Member || Member <- lists:usort(Set), lists:member(Member, Members)].

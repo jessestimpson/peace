@@ -81,43 +81,62 @@
 %% The earliest and the latest version that a server handles.
 -type range() :: {version(), version()}.
 
-%% The range of a server with the configuration `Config'.
+%% @doc Returns the range of a server with the configuration `Config'.
 -spec range(map()) -> range().
 -ifdef(TEST).
-range(Config) -> maps:get(test_msg_versions, Config, {?MSG_VERSION_MIN, ?MSG_VERSION}).
+range(Config) ->
+    maps:get(test_msg_versions, Config, {?MSG_VERSION_MIN, ?MSG_VERSION}).
 -else.
-range(_Config) -> {?MSG_VERSION_MIN, ?MSG_VERSION}.
+range(_Config) ->
+    {?MSG_VERSION_MIN, ?MSG_VERSION}.
 -endif.
 
-%% The version of a message from a server with the range `Mine' to a
-%% server with the range `Peer'. `Peer' is `undefined' when the range is
-%% not known.
+%% @doc Returns the version of a message from a sender with the range
+%% `{Min, Max}' to a receiver with the range `{ReceiverMin, ReceiverMax}'.
+%% The second argument is `undefined' when the range of the receiver is not
+%% known.
 -spec choose(range(), range() | undefined) -> version().
-choose({Min, _Max}, undefined) -> Min;
-choose({Min, Max}, {_PeerMin, PeerMax}) -> max(Min, min(Max, PeerMax)).
+choose({Min, _Max}, undefined) ->
+    Min;
+choose({Min, Max}, {_ReceiverMin, ReceiverMax}) ->
+    max(Min, min(Max, ReceiverMax)).
 
-%% Whether a server with the range `Range' handles the version `Version'.
+%% @doc Returns whether a server with the range `{Min, Max}' handles the
+%% version `Version'.
 -spec handles(term(), range()) -> boolean().
-handles(Version, {Min, Max}) -> is_integer(Version) andalso Version >= Min andalso Version =< Max.
+handles(Version, {Min, Max}) ->
+    is_integer(Version) andalso Version >= Min andalso Version =< Max.
 
-%% The body of the message `Msg' in the version `Version'.
+%% @doc Returns the body of the message `Msg' in the version `Version'.
 -spec encode(version(), term()) -> term().
-encode(?MSG_VERSION, Msg) -> Msg;
-encode(Version, Msg) -> test_encode(Version, Msg).
+encode(?MSG_VERSION, Msg) ->
+    Msg;
+encode(Version, Msg) ->
+    encode_test_version(Version, Msg).
 
-%% The message in the body `Body' of the version `Version'.
+%% @doc Returns the message in the body `Body' of the version `Version'.
 -spec decode(version(), term()) -> {ok, term()} | error.
-decode(?MSG_VERSION, Body) -> {ok, Body};
-decode(Version, Body) -> test_decode(Version, Body).
+decode(?MSG_VERSION, Body) ->
+    {ok, Body};
+decode(Version, Body) ->
+    decode_test_version(Version, Body).
 
+%% See "Test versions" in the module documentation.
 -ifdef(TEST).
-test_encode(Version, Msg) when Version > ?MSG_VERSION -> {peace_test_version, Version, Msg}.
+encode_test_version(Version, Msg) when Version > ?MSG_VERSION ->
+    {peace_test_version, Version, Msg}.
 
-test_decode(Version, {peace_test_version, Version, Msg}) when Version > ?MSG_VERSION -> {ok, Msg};
-test_decode(_Version, _Body) -> error.
+decode_test_version(Version, {peace_test_version, BodyVersion, Msg}) when
+    Version > ?MSG_VERSION, BodyVersion =:= Version
+->
+    {ok, Msg};
+decode_test_version(_Version, _Body) ->
+    error.
 -else.
--spec test_encode(version(), term()) -> no_return().
-test_encode(Version, _Msg) -> error({message_version, Version}).
+-spec encode_test_version(version(), term()) -> no_return().
+encode_test_version(Version, _Msg) ->
+    error({message_version, Version}).
 
-test_decode(_Version, _Body) -> error.
+decode_test_version(_Version, _Body) ->
+    error.
 -endif.

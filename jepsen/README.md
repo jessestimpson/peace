@@ -112,7 +112,7 @@ changes clocks in two ways:
   sets the macro. The option does not change the timers of the emulator.
 
 Read leases assume that the clock rates of the servers differ by less than
-one tenth. See "Read leases" in [peace_core](../src/peace_core.erl).
+one tenth. See [peace_core_lease](../src/peace_core_lease.erl).
 
 ### Verdict
 

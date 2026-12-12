@@ -25,11 +25,34 @@
 -export([encode/2, crc/1, decode/1]).
 
 %% @doc Encodes `Term'. Returns the chunks in order and the number of bytes
-%% of the encoding. Every chunk except the last chunk holds `Bytes' bytes.
+%% of the encoding. Every chunk except the last chunk holds `ChunkBytes'
+%% bytes.
 -spec encode(term(), pos_integer()) -> {[iodata()], non_neg_integer()}.
-encode(Term, Bytes) ->
+encode(Term, ChunkBytes) ->
     Iovec = erlang:term_to_iovec(Term),
-    {split(Iovec, Bytes, Bytes, [], []), iolist_size(Iovec)}.
+    {split_into_chunks(Iovec, ChunkBytes, ChunkBytes, [], []), iolist_size(Iovec)}.
+
+%% `Room' is the number of bytes that the chunk that is being built can
+%% still take. `Parts' holds the binaries of that chunk in reverse order.
+%% `Chunks' holds the complete chunks in reverse order.
+split_into_chunks([], _ChunkBytes, _Room, [], Chunks) ->
+    lists:reverse(Chunks);
+split_into_chunks([], _ChunkBytes, _Room, Parts, Chunks) ->
+    lists:reverse([lists:reverse(Parts) | Chunks]);
+split_into_chunks([Bin | Rest], ChunkBytes, Room, Parts, Chunks) ->
+    case byte_size(Bin) of
+        0 ->
+            split_into_chunks(Rest, ChunkBytes, Room, Parts, Chunks);
+        Size when Size < Room ->
+            split_into_chunks(Rest, ChunkBytes, Room - Size, [Bin | Parts], Chunks);
+        Size when Size =:= Room ->
+            Chunk = lists:reverse([Bin | Parts]),
+            split_into_chunks(Rest, ChunkBytes, ChunkBytes, [], [Chunk | Chunks]);
+        _Larger ->
+            <<Fitting:Room/binary, Remainder/binary>> = Bin,
+            Chunk = lists:reverse([Fitting | Parts]),
+            split_into_chunks([Remainder | Rest], ChunkBytes, ChunkBytes, [], [Chunk | Chunks])
+    end.
 
 %% @doc The CRC of an encoding.
 -spec crc([iodata()]) -> non_neg_integer().
@@ -41,22 +64,3 @@ crc(Chunks) ->
 -spec decode([iodata()]) -> term().
 decode(Chunks) ->
     binary_to_term(iolist_to_binary(Chunks)).
-
-%% `Room' is the number of bytes that the chunk that is being built can
-%% still take. `Parts' holds the binaries of that chunk in reverse order.
-split([], _Bytes, _Room, [], Chunks) ->
-    lists:reverse(Chunks);
-split([], _Bytes, _Room, Parts, Chunks) ->
-    lists:reverse([lists:reverse(Parts) | Chunks]);
-split([Bin | Rest], Bytes, Room, Parts, Chunks) ->
-    case byte_size(Bin) of
-        0 ->
-            split(Rest, Bytes, Room, Parts, Chunks);
-        Size when Size < Room ->
-            split(Rest, Bytes, Room - Size, [Bin | Parts], Chunks);
-        Size when Size =:= Room ->
-            split(Rest, Bytes, Bytes, [], [lists:reverse([Bin | Parts]) | Chunks]);
-        _Size ->
-            <<Head:Room/binary, Tail/binary>> = Bin,
-            split([Tail | Rest], Bytes, Bytes, [], [lists:reverse([Head | Parts]) | Chunks])
-    end.
