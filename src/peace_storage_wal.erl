@@ -204,37 +204,29 @@ other_generation_files(Dir, Generation, Checkpoints, Logs) ->
         [generation_file(Dir, Other, ".wal") || Other <- Logs, Other =/= Generation].
 
 open_generation(Dir, Generation, OtherFiles, Args) ->
-    case recover_generation(Dir, Generation, OtherFiles) of
-        {ok, Contents, Snapshot} ->
-            IoMod = maps:get(io, Args, file),
-            {ok, LogFd} = open_log(IoMod, Dir, Generation),
-            Wal = #wal{
-                dir = Dir,
-                io_mod = IoMod,
-                generation = Generation,
-                log_fd = LogFd,
-                contents = Contents,
-                chunk_bytes = maps:get(checkpoint_chunk_bytes, Args, ?CHUNK_BYTES)
-            },
-            {ok, Wal, stored(Contents, Snapshot)};
-        {error, Reason} ->
-            {error, Reason}
+    maybe
+        {ok, Contents, Snapshot} ?= recover_generation(Dir, Generation, OtherFiles),
+        IoMod = maps:get(io, Args, file),
+        {ok, LogFd} = open_log(IoMod, Dir, Generation),
+        Wal = #wal{
+            dir = Dir,
+            io_mod = IoMod,
+            generation = Generation,
+            log_fd = LogFd,
+            contents = Contents,
+            chunk_bytes = maps:get(checkpoint_chunk_bytes, Args, ?CHUNK_BYTES)
+        },
+        {ok, Wal, stored(Contents, Snapshot)}
     end.
 
 %% Reads the checkpoint and the log of the generation. Deletes the files of
 %% every other generation after the checkpoint is read without an error.
 recover_generation(Dir, Generation, OtherFiles) ->
-    case read_checkpoint(Dir, Generation) of
-        {ok, CheckpointContents, Snapshot} ->
-            ok = delete_files(OtherFiles),
-            case replay(generation_file(Dir, Generation, ".wal"), CheckpointContents) of
-                {ok, Contents} ->
-                    {ok, Contents, Snapshot};
-                {error, Reason} ->
-                    {error, Reason}
-            end;
-        {error, Reason} ->
-            {error, Reason}
+    maybe
+        {ok, CheckpointContents, Snapshot} ?= read_checkpoint(Dir, Generation),
+        ok = delete_files(OtherFiles),
+        {ok, Contents} ?= replay(generation_file(Dir, Generation, ".wal"), CheckpointContents),
+        {ok, Contents, Snapshot}
     end.
 
 read_checkpoint(_Dir, 0) ->
@@ -481,14 +473,12 @@ open_log(IoMod, Dir, Generation) ->
     end.
 
 create_log(IoMod, Dir, Path) ->
-    case io_open(IoMod, Path, [append, raw, binary]) of
-        {ok, LogFd} ->
-            Written = io_write(IoMod, LogFd, ?HEADER),
-            Synced = io_sync(IoMod, LogFd),
-            DirSynced = sync_dir(IoMod, Dir),
-            create_log_result(Written, Synced, DirSynced, LogFd);
-        {error, Reason} ->
-            {error, Reason}
+    maybe
+        {ok, LogFd} ?= io_open(IoMod, Path, [append, raw, binary]),
+        Written = io_write(IoMod, LogFd, ?HEADER),
+        Synced = io_sync(IoMod, LogFd),
+        DirSynced = sync_dir(IoMod, Dir),
+        create_log_result(Written, Synced, DirSynced, LogFd)
     end.
 
 create_log_result(ok, ok, ok, LogFd) ->
@@ -497,13 +487,11 @@ create_log_result(Written, Synced, DirSynced, _LogFd) ->
     {error, {create_log, {Written, Synced, DirSynced}}}.
 
 sync_dir(IoMod, Dir) ->
-    case file:open(Dir, [read, raw, directory]) of
-        {ok, DirFd} ->
-            Result = io_sync(IoMod, DirFd),
-            _ = file:close(DirFd),
-            Result;
-        {error, Reason} ->
-            {error, Reason}
+    maybe
+        {ok, DirFd} ?= file:open(Dir, [read, raw, directory]),
+        Result = io_sync(IoMod, DirFd),
+        _ = file:close(DirFd),
+        Result
     end.
 
 encode_record(Term) ->

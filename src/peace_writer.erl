@@ -89,11 +89,9 @@ start_link(Id = {Name, _Node}, Mod, Args) ->
     end.
 
 ask_stored(Pid) ->
-    case gen_server:call(Pid, stored, infinity) of
-        {ok, Stored} ->
-            {ok, Pid, Stored};
-        {error, Reason} ->
-            {error, Reason}
+    maybe
+        {ok, Stored} ?= gen_server:call(Pid, stored, infinity),
+        {ok, Pid, Stored}
     end.
 
 start_link_after_stop(OldPid, Id, Mod, Args) ->

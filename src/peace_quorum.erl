@@ -169,11 +169,9 @@ validate(Spec, Members) ->
     end.
 
 validate_spec(Spec, Members) ->
-    case check_shape(Spec, Members) of
-        ok ->
-            check_intersection(Spec, Members);
-        {error, Reason} ->
-            {error, Reason}
+    maybe
+        ok ?= check_shape(Spec, Members),
+        check_intersection(Spec, Members)
     end.
 
 check_shape(majority, _Members) ->
