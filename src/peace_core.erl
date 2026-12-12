@@ -63,11 +63,11 @@
 %% <li>A follower receives nothing from a leader for one election
 %%   timeout.</li>
 %% <li>The follower picks an epoch higher than every epoch it has seen. It
-%%   sends `{prepare, Epoch, From}'. `From' is the first undecided index of
-%%   the follower. The follower is now a candidate.</li>
+%%   sends `#prepare{epoch, first_index}'. `first_index' is the first
+%%   undecided index of the follower. The follower is now a candidate.</li>
 %% <li>An acceptor promises the epoch only if the epoch is higher than the
 %%   epoch that the acceptor has promised. The acceptor replies with every
-%%   log entry that it holds at index `From' or above.</li>
+%%   log entry that it holds at index `first_index' or above.</li>
 %% <li>An acceptor that has promised a higher epoch replies with that epoch.
 %%   This reply is a NACK (section 3.1). The candidate then abandons its
 %%   campaign. The next campaign of that server uses an epoch higher than
@@ -105,10 +105,11 @@
 %%
 %% <ol>
 %% <li>The leader assigns the next index to the value and sends
-%%   `{propose, Epoch, Entries, Commit, Stamp}'. `Commit' is the commit
-%%   index of the leader. `Stamp' is the clock reading of the leader.</li>
+%%   `#propose{epoch, entries, commit_index, stamp}'. `commit_index' is the
+%%   commit index of the leader. `stamp' is the clock reading of the
+%%   leader.</li>
 %% <li>An acceptor that has not promised a higher epoch stores the entries
-%%   and replies `{accept, Epoch, Indexes, Stamp}'. `Stamp' is the clock
+%%   and replies `#accept{epoch, indexes, stamp}'. `stamp' is the clock
 %%   reading from the propose message.</li>
 %% <li>The value at an index is decided when a phase-two quorum has accepted
 %%   it.</li>
@@ -138,7 +139,7 @@
 %%   has reached an index, and the entry of the follower at that index is
 %%   from the epoch of that leader.</li>
 %% <li>`CatchUp': a server is told directly that the entry is decided. The
-%%   server is told by `{learned, Entries}' in reply to `{catchup, From}',
+%%   server is told by `{learned, Entries}' in reply to `#catchup{}',
 %%   or by a promise.</li>
 %% </ul>
 %%
@@ -358,9 +359,9 @@
 %%   its leader has decided, answers a proposal of the leader with
 %%   `config_request' in addition to `accept'.</li>
 %% <li>A leader that receives `config_request' from a member answers
-%%   `{config, Index, Config}'. `Index' is the commit index of the leader
-%%   and `Config' is the configuration as of that index.</li>
-%% <li>The server stores `Config' as the configuration that formed the
+%%   `#config{index, config}'. `index' is the commit index of the leader
+%%   and `config' is the configuration as of that index.</li>
+%% <li>The server stores `config' as the configuration that formed the
 %%   cluster if the server still has no configuration, its commit index is
 %%   at least `Index', `Config' is not a joint configuration and `Config'
 %%   names the server.</li>
@@ -465,9 +466,9 @@
 %%   addresses in `rejoin'.</li>
 %% <li>A leader that receives the request from a server that has the
 %%   address of a member, and that is not that member, sends
-%%   `{challenge, Nonce}' to the incarnation that asked. The nonce holds
+%%   `#challenge{nonce}' to the incarnation that asked. The nonce holds
 %%   the epoch of the leader.</li>
-%% <li>The server answers `{challenge_ok, Nonce}'.</li>
+%% <li>The server answers `#challenge_ok{nonce}'.</li>
 %% <li>On its next heartbeat, the leader replaces the members whose
 %%   replacements have answered. The servers that answer within one
 %%   heartbeat interval are replaced by one change.</li>
@@ -519,6 +520,7 @@
 -module(peace_core).
 
 -include("peace_core.hrl").
+-include("peace_msg.hrl").
 
 -export([init/2, init/3, handle/2, handle/3, stored_events/2, address/1]).
 %% `peace_core_membership' calls these functions.
@@ -594,23 +596,23 @@
     | {cfg, config()}
     | noop.
 
+%% The records are in `peace_msg.hrl'.
 -type msg() ::
-    {prepare, peace:epoch(), From :: peace:index()}
-    | {promise, peace:epoch(), [report()], Snapshot :: non_neg_integer()}
-    | {propose, peace:epoch(), [{peace:index(), value()}], Commit :: peace:index(),
-        Stamp :: integer()}
-    | {accept, peace:epoch(), [peace:index()], Stamp :: integer()}
-    | {nack, peace:epoch()}
-    | {prevote, peace:epoch()}
-    | {prevote_ok, peace:epoch()}
-    | {catchup, From :: peace:index()}
+    #prepare{}
+    | #promise{}
+    | #propose{}
+    | #accept{}
+    | #nack{}
+    | #prevote{}
+    | #prevote_ok{}
+    | #catchup{}
     | {learned, [{peace:index(), value()}]}
-    | {install, peace:index(), snapshot()}
+    | #install{}
     | replace_request
     | config_request
-    | {config, peace:index(), config()}
-    | {challenge, nonce()}
-    | {challenge_ok, nonce()}.
+    | #config{}
+    | #challenge{}
+    | #challenge_ok{}.
 
 %% A nonce identifies one challenge of one leader. See "Member identity".
 -type nonce() :: {peace:epoch(), pos_integer()}.
@@ -835,7 +837,7 @@ ask_for_prevotes(Core0) ->
     {Core, Enter} = become(follower, Core0#core{
         leader = undefined, epoch = undefined, promises = #{}, prevote = {Epoch, []}
     }),
-    Prevotes = [{send, Peer, {prevote, Epoch}} || Peer <- peers(Core)],
+    Prevotes = [{send, Peer, #prevote{epoch = Epoch}} || Peer <- peers(Core)],
     {Core, Enter ++ [{timer, election, reset}] ++ Prevotes}.
 
 force_election(Core = #core{role = leader}) ->
@@ -956,13 +958,13 @@ received(Msg, Peer, Core) ->
 %% message were lost. See "A passive server". A passive server does not
 %% accept a proposal and sends no `accept'. It asks for the decided values
 %% that it does not have.
-received_while_silent({prepare, _Epoch, _From}, _Peer, Core) ->
+received_while_silent(#prepare{}, _Peer, Core) ->
     {Core, []};
-received_while_silent({prevote, _Epoch}, _Peer, Core) ->
+received_while_silent(#prevote{}, _Peer, Core) ->
     {Core, []};
-received_while_silent({prevote_ok, _Epoch}, _Peer, Core) ->
+received_while_silent(#prevote_ok{}, _Peer, Core) ->
     {Core, []};
-received_while_silent({propose, _Epoch, _Entries, LeaderCommit, _Stamp}, Peer, Core0) ->
+received_while_silent(#propose{commit_index = LeaderCommit}, Peer, Core0) ->
     Core = Core0#core{leader = Peer},
     Effects =
         [{timer, election, reset}] ++
@@ -972,33 +974,33 @@ received_while_silent({propose, _Epoch, _Entries, LeaderCommit, _Stamp}, Peer, C
 received_while_silent(Msg, Peer, Core) ->
     message(Msg, Peer, Core).
 
-message(Msg = {prepare, _Epoch, _From}, Peer, Core) ->
+message(Msg = #prepare{}, Peer, Core) ->
     election_request(Msg, Peer, Core);
-message(Msg = {prevote, _Epoch}, Peer, Core) ->
+message(Msg = #prevote{}, Peer, Core) ->
     election_request(Msg, Peer, Core);
-message({promise, Epoch, Entries, SnapshotIndex}, Peer, Core) ->
+message(#promise{epoch = Epoch, entries = Entries, snapshot_index = SnapshotIndex}, Peer, Core) ->
     promise(Epoch, Entries, SnapshotIndex, Peer, Core);
-message({nack, Epoch}, _Peer, Core) ->
-    nack(Epoch, Core);
-message({prevote_ok, Epoch}, Peer, Core) ->
+message(#nack{promised = Promised}, _Peer, Core) ->
+    nack(Promised, Core);
+message(#prevote_ok{epoch = Epoch}, Peer, Core) ->
     prevote_ok(Epoch, Peer, Core);
-message(Proposal = {propose, _Epoch, _Entries, _LeaderCommit, _Stamp}, Peer, Core) ->
+message(Proposal = #propose{}, Peer, Core) ->
     proposal(Proposal, Peer, Core);
-message({accept, Epoch, Indexes, Stamp}, Peer, Core) ->
+message(#accept{epoch = Epoch, indexes = Indexes, stamp = Stamp}, Peer, Core) ->
     accept(Epoch, Indexes, Stamp, Peer, Core);
 message(replace_request, Peer, Core) ->
     peace_core_membership:replace_request(Peer, Core);
-message({challenge, Nonce}, Peer, Core) ->
+message(#challenge{nonce = Nonce}, Peer, Core) ->
     challenged(Nonce, Peer, Core);
-message({challenge_ok, Nonce}, Peer, Core) ->
+message(#challenge_ok{nonce = Nonce}, Peer, Core) ->
     peace_core_membership:challenge_ok(Nonce, Peer, Core);
 message(config_request, Peer, Core) ->
     peace_core_membership:config_request(Peer, Core);
-message({config, Index, Config}, _Peer, Core) ->
+message(#config{index = Index, config = Config}, _Peer, Core) ->
     peace_core_membership:founding_config(Index, Config, Core);
-message({catchup, From}, Peer, Core) ->
+message(#catchup{first_index = From}, Peer, Core) ->
     catchup(From, Peer, Core);
-message({install, Index, Snapshot}, _Peer, Core) ->
+message(#install{index = Index, snapshot = Snapshot}, _Peer, Core) ->
     install(Index, Snapshot, Core);
 message({learned, Entries}, Peer, Core) ->
     learn(Entries, Peer, Core).
@@ -1019,9 +1021,9 @@ election_request(Msg, Peer, Core) ->
             {Core, []}
     end.
 
-election_request_of_member({prepare, Epoch, From}, Peer, Core) ->
+election_request_of_member(#prepare{epoch = Epoch, first_index = From}, Peer, Core) ->
     prepare(Epoch, From, Peer, Core);
-election_request_of_member({prevote, Epoch}, Peer, Core) ->
+election_request_of_member(#prevote{epoch = Epoch}, Peer, Core) ->
     prevote_request(Epoch, Peer, Core).
 
 %% TLA+ Promise.
@@ -1037,13 +1039,17 @@ prepare(Epoch, From, Peer, Core = #core{promised = Promised}) when Epoch > Promi
             make_promise(Epoch, From, Peer, Core)
     end;
 prepare(Epoch, _From, Peer, Core = #core{promised = Promised}) when Epoch < Promised ->
-    {Core, [{send, Peer, {nack, Promised}}]};
+    {Core, [{send, Peer, #nack{promised = Promised}}]};
 prepare(_Epoch, _From, _Peer, Core) ->
     {Core, []}.
 
 make_promise(Epoch, From, Peer, Core0 = #core{seen = Seen}) ->
     {Core, Follow} = follow(Core0#core{promised = Epoch, seen = max(Epoch, Seen)}, undefined),
-    Promise = {promise, Epoch, entries_from(From, Core#core.log), Core#core.snapshot_index},
+    Promise = #promise{
+        epoch = Epoch,
+        entries = entries_from(From, Core#core.log),
+        snapshot_index = Core#core.snapshot_index
+    },
     {Core, [{persist, #{promised => Epoch}}] ++ Follow ++ [{send, Peer, Promise}]}.
 
 %% A prevote asks whether this server would promise `Epoch'. This server
@@ -1055,10 +1061,10 @@ prevote_request(Epoch, Peer, Core = #core{promised = Promised, leader = undefine
         true ->
             {Core, []};
         false ->
-            {Core, [{send, Peer, {prevote_ok, Epoch}}]}
+            {Core, [{send, Peer, #prevote_ok{epoch = Epoch}}]}
     end;
 prevote_request(Epoch, Peer, Core = #core{promised = Promised}) when Epoch < Promised ->
-    {Core, [{send, Peer, {nack, Promised}}]};
+    {Core, [{send, Peer, #nack{promised = Promised}}]};
 prevote_request(_Epoch, _Peer, Core) ->
     {Core, []}.
 
@@ -1070,7 +1076,7 @@ promise(Epoch, _Entries, SnapshotIndex, Peer, Core0 = #core{role = candidate, ep
     Epoch =:= Mine, SnapshotIndex >= Core0#core.first_asked, Core0#core.snapshot_guard
 ->
     {Core, Follow} = follow(Core0, undefined),
-    {Core, Follow ++ [{send, Peer, {catchup, Core#core.commit_index + 1}}]};
+    {Core, Follow ++ [{send, Peer, #catchup{first_index = Core#core.commit_index + 1}}]};
 promise(Epoch, Entries, _SnapshotIndex, Peer, Core = #core{role = candidate, epoch = Mine}) when
     Epoch =:= Mine
 ->
@@ -1127,7 +1133,7 @@ campaign(Core0 = #core{id = Id, commit_index = Commit}) ->
         prevote = undefined,
         asked = Peers
     }),
-    Prepares = [{send, Peer, {prepare, Epoch, Commit + 1}} || Peer <- Peers],
+    Prepares = [{send, Peer, #prepare{epoch = Epoch, first_index = Commit + 1}} || Peer <- Peers],
     Effects = [{persist, #{promised => Epoch}}] ++ Enter ++ [{timer, election, reset}] ++ Prepares,
     lead_with_quorum(Core, Effects).
 
@@ -1146,7 +1152,7 @@ lead_with_quorum(Core = #core{role = candidate, id = Id, promises = Promises}, E
 prepare_named_servers(Bar, Core, Effects) ->
     #core{id = Id, epoch = Epoch, first_asked = From, asked = Asked} = Core,
     New = (peace_core_config:members_of_each(Bar) -- [Id]) -- Asked,
-    Prepares = [{send, Peer, {prepare, Epoch, From}} || Peer <- New],
+    Prepares = [{send, Peer, #prepare{epoch = Epoch, first_index = From}} || Peer <- New],
     {Core#core{asked = Asked ++ New}, Effects ++ Prepares}.
 
 %% TLA+ Bar. See `peace_core_config:candidate_configs/2'.
@@ -1256,13 +1262,13 @@ propose_again(Index, Entry, {Log, Acks, Changed}) ->
 %%
 %% The accept is sent even when there was nothing to accept. The leader uses
 %% the accept to know that this server still receives its messages.
-proposal({propose, Epoch = {_Round, Owner}, Entries, LeaderCommit, Stamp}, Peer, Core0) when
+proposal(#propose{epoch = Epoch = {_Round, Owner}, entries = Entries, commit_index = LeaderCommit, stamp = Stamp}, Peer, Core0) when
     Epoch >= Core0#core.promised, Owner =:= Peer
 ->
     {Follower, Follow} = follow_leader(Peer, Core0),
     {Accepted, Written} = accept_entries(Epoch, Entries, LeaderCommit, Follower),
     {Core, Applied} = peace_core_learner:advance(Accepted),
-    Accept = {send, Peer, {accept, Epoch, [Index || {Index, _Value} <- Entries], Stamp}},
+    Accept = {send, Peer, #accept{epoch = Epoch, indexes = [Index || {Index, _Value} <- Entries], stamp = Stamp}},
     Effects =
         persist_accepted(Epoch, Core0#core.promised, Written) ++
             Follow ++
@@ -1272,7 +1278,7 @@ proposal({propose, Epoch = {_Round, Owner}, Entries, LeaderCommit, Stamp}, Peer,
             peace_core_membership:ask_for_config(Peer, LeaderCommit, Core),
     {Core, Effects};
 proposal(_Proposal, Peer, Core = #core{promised = Promised}) ->
-    {Core, [{send, Peer, {nack, Promised}}]}.
+    {Core, [{send, Peer, #nack{promised = Promised}}]}.
 
 follow_leader(Peer, Core = #core{role = follower, leader = Leader}) when Leader =:= Peer ->
     {Core, [{timer, election, reset}]};
@@ -1351,7 +1357,7 @@ accept(_Epoch, _Indexes, _Stamp, _Peer, Core) ->
 %% incarnation of this server. The answer therefore shows that this
 %% incarnation runs now.
 challenged(Nonce, Peer, Core) ->
-    {Core, [{send, Peer, {challenge_ok, Nonce}}]}.
+    {Core, [{send, Peer, #challenge_ok{nonce = Nonce}}]}.
 
 %% The first clause: the entries have been removed. The state that the
 %% entries produced is still held. The state as of the commit index serves
@@ -1359,7 +1365,7 @@ challenged(Nonce, Peer, Core) ->
 catchup(From, Peer, Core = #core{commit_index = Commit, snapshot_index = SnapshotIndex}) when
     From >= 1, From =< SnapshotIndex
 ->
-    {Core, [{send, Peer, {install, Commit, snapshot_contents(Core)}}]};
+    {Core, [{send, Peer, #install{index = Commit, snapshot = snapshot_contents(Core)}}]};
 catchup(From, Peer, Core = #core{commit_index = Commit, log = Log}) when
     From >= 1, From =< Commit
 ->
@@ -1449,7 +1455,7 @@ has_conflict([{Index, {learned, Value}} | Rest], Core = #core{log = Log, epoch =
 next_batch_request(Entries, New, Peer, #core{commit_index = Commit}) when
     length(Entries) >= ?MAX_BATCH, New =/= []
 ->
-    [{send, Peer, {catchup, Commit + 1}}];
+    [{send, Peer, #catchup{first_index = Commit + 1}}];
 next_batch_request(_Entries, _New, _Peer, _Core) ->
     [].
 
@@ -1515,7 +1521,8 @@ send_proposal(Index, Value, Proposal, Persist, Core0) ->
     {Decided, DecideEffects} = decide_after_proposal(Proposal, Index, Core0),
     {Core, Targets} = targets(Decided),
     #core{epoch = Epoch, commit_index = Commit, now = Now} = Core,
-    Proposals = [{send, Peer, {propose, Epoch, [{Index, Value}], Commit, Now}} || Peer <- Targets],
+    Propose = #propose{epoch = Epoch, entries = [{Index, Value}], commit_index = Commit, stamp = Now},
+    Proposals = [{send, Peer, Propose} || Peer <- Targets],
     {Core, Persist ++ DecideEffects ++ Proposals}.
 
 %% A configuration entry changes the configuration in force, and with it the
@@ -1558,7 +1565,12 @@ prefer(Core = #core{id = Id, heard = Heard, configs = Configs}) ->
 broadcast(Core = #core{epoch = Epoch, commit_index = Commit, acks = Acks, now = Now}, Quiet) ->
     Open = lists:sort(maps:to_list(Acks)),
     [
-        {send, Peer, {propose, Epoch, unacknowledged(Peer, Open, Quiet, Core), Commit, Now}}
+        {send, Peer, #propose{
+            epoch = Epoch,
+            entries = unacknowledged(Peer, Open, Quiet, Core),
+            commit_index = Commit,
+            stamp = Now
+        }}
      || Peer <- peers(Core)
     ].
 
@@ -1829,7 +1841,7 @@ is_phase_two_quorum(Set, #core{configs = Configs}) ->
 %% cannot mark as decided from its own log. The entries at those indexes are
 %% missing, or they are from an older epoch.
 catchup_request(Peer, LeaderCommit, #core{commit_index = Commit}) when Commit < LeaderCommit ->
-    [{send, Peer, {catchup, Commit + 1}}];
+    [{send, Peer, #catchup{first_index = Commit + 1}}];
 catchup_request(_Peer, _LeaderCommit, _Core) ->
     [].
 

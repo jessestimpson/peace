@@ -34,6 +34,7 @@
 
 -include("peace.hrl").
 -include("peace_eta.hrl").
+-include("peace_msg.hrl").
 -eta_observe({state, [core, inflight, snapshots]}).
 
 -export([start_link/1, start/1]).
@@ -83,6 +84,21 @@
 
 %% The maximum number of events in one group. See `handle_event/2'.
 -define(MAX_GROUP, 256).
+
+%% A `propose' or an `accept' that `coalesce/1' builds from several
+%% messages to one peer. `parts' holds the entries or the indexes of each
+%% message that was added, newest first. A built message is never sent.
+-record(built_propose, {
+    epoch :: peace:epoch(),
+    parts :: [[{peace:index(), peace_core:value()}]],
+    commit_index :: peace:index(),
+    stamp :: integer()
+}).
+-record(built_accept, {
+    epoch :: peace:epoch(),
+    parts :: [[peace:index()]],
+    stamp :: integer()
+}).
 
 -record(state, {
     core :: peace_core:core(),
@@ -377,7 +393,7 @@ new_incarnation(_Config) ->
 store_identity(Writer, Meta) ->
     ok = peace_writer:write(Writer, 0, #{meta => Meta}),
     receive
-        {written, Pid, 0} when Pid =:= Writer ->
+        #written{writer = Pid, seq = 0} when Pid =:= Writer ->
             ok
     end.
 
@@ -494,18 +510,18 @@ handle_info(peace_backlog, State) ->
     {noreply, handle_backlog(State#state{backlog_note = false})};
 handle_info({timeout, Ref, Timer}, State) ->
     {noreply, handle_timeout(Timer, Ref, State)};
-handle_info(Envelope = {peace_msg, _Version, _Range, _Peer, _Dest, _Body}, State) ->
+handle_info(Envelope = #peace_msg{}, State) ->
     {noreply, handle_envelope(Envelope, State)};
-handle_info(Envelope = {peace_chunk, _Version, _Range, _Peer, _Dest, _Body}, State) ->
+handle_info(Envelope = #peace_chunk{}, State) ->
     {noreply, handle_envelope(Envelope, State)};
-handle_info({peace_versions, Range, Peer}, State) ->
+handle_info(#peace_versions{range = Range, from = Peer}, State) ->
     {noreply, learn_versions(Peer, Range, State)};
-handle_info({written, Pid, Seq}, State = #state{writer = Writer}) when Pid =:= Writer ->
+handle_info(#written{writer = Pid, seq = Seq}, State = #state{writer = Writer}) when Pid =:= Writer ->
     {noreply, handle_stored_events(writes_returned(Seq, State))};
-handle_info({snapshot_written, Pid}, State = #state{writer = Writer, snapshots = [_ | _]})
+handle_info(#snapshot_written{writer = Pid}, State = #state{writer = Writer, snapshots = [_ | _]})
         when Pid =:= Writer ->
     {noreply, drop_stored_snapshot(State)};
-handle_info({peace_encoded, Index, Chunks, Size, Crc}, State) ->
+handle_info(#peace_encoded{index = Index, chunks = Chunks, size = Size, crc = Crc}, State) ->
     {Transfer, Sends} = peace_transfer:encoded(Index, Chunks, Size, Crc, State#state.transfer),
     {noreply, send_transfer_msgs(Sends, State#state{transfer = Transfer})};
 handle_info({'DOWN', Monitor, process, _Pid, _Reason}, State) ->
@@ -542,13 +558,18 @@ timeout_event(heartbeat) ->
 
 %% Handles an envelope that holds a message of the protocol or of a
 %% snapshot transfer. See `peace_wire'.
-handle_envelope({Tag, Version, Range, Peer, Dest, Body}, State) ->
+handle_envelope(Envelope = #peace_msg{version = Version, range = Range, from = Peer, body = Body}, State) ->
+    open_envelope(Version, Range, Peer, Body, Envelope, State);
+handle_envelope(Envelope = #peace_chunk{version = Version, range = Range, from = Peer, body = Body}, State) ->
+    open_envelope(Version, Range, Peer, Body, Envelope, State).
+
+open_envelope(Version, Range, Peer, Body, Envelope, State) ->
     Learned = learn_versions(Peer, Range, State),
     case peace_wire:handles(Version, Learned#state.versions) of
         true ->
             case peace_wire:decode(Version, Body) of
                 {ok, Msg} ->
-                    handle_decoded(Tag, Peer, Dest, Msg, Learned);
+                    handle_decoded(Envelope, Msg, Learned);
                 error ->
                     Learned
             end;
@@ -566,7 +587,7 @@ refuse_version(Version, Peer, State) ->
     warn_of_refused_version(Version, node_of_address(Address), Told).
 
 send_versions(Address = {_Name, _Node}, State = #state{core = Core, versions = Versions}) ->
-    send_noconnect(Address, {peace_versions, Versions, peace_core:id(Core)}, State);
+    send_noconnect(Address, #peace_versions{range = Versions, from = peace_core:id(Core)}, State);
 send_versions(_NoAddress, State) ->
     State.
 
@@ -590,14 +611,14 @@ warn_of_refused_version(Version, Node, State = #state{refused_versions = Refused
 
 %% Handles a message that was decoded. A message of a snapshot transfer
 %% with another destination is for another incarnation of this server.
-handle_decoded(peace_msg, Peer, Dest, Msg, State) ->
+handle_decoded(#peace_msg{from = Peer, to = Dest}, Msg, State) ->
     case is_for_this_member(Dest, Msg, State) of
         true ->
             handle_event({msg, Peer, Msg}, State);
         false ->
             State
     end;
-handle_decoded(peace_chunk, Peer, Dest, TransferMsg, State = #state{core = Core}) ->
+handle_decoded(#peace_chunk{from = Peer, to = Dest}, TransferMsg, State = #state{core = Core}) ->
     case Dest =:= peace_core:id(Core) of
         true ->
             handle_transfer_msg(Peer, TransferMsg, State);
@@ -612,16 +633,16 @@ is_for_this_member(Dest, _Msg, #state{core = Core}) ->
     Dest =:= peace_core:id(Core).
 
 %% Handles a message of a snapshot transfer. See `peace_transfer'.
-handle_transfer_msg(Peer, {offer, Id}, State = #state{core = Core, clock_rate = ClockRate}) ->
+handle_transfer_msg(Peer, #offer{id = Id}, State = #state{core = Core, clock_rate = ClockRate}) ->
     Now = now_ms(ClockRate),
     Commit = peace_core:commit_index(Core),
     {Transfer, Sends} = peace_transfer:offered(Peer, Id, Commit, Now, State#state.transfer),
     send_transfer_msgs(Sends, State#state{transfer = Transfer});
-handle_transfer_msg(Peer, Chunk = {chunk, _Id, _Offset, _Bytes}, State) ->
+handle_transfer_msg(Peer, Chunk = #chunk{}, State) ->
     Now = now_ms(State#state.clock_rate),
     {Transfer, Sends, Install} = peace_transfer:chunk(Peer, Chunk, Now, State#state.transfer),
     install_received(Install, Peer, send_transfer_msgs(Sends, State#state{transfer = Transfer}));
-handle_transfer_msg(Peer, {request, Id, Offset}, State) ->
+handle_transfer_msg(Peer, #request{id = Id, offset = Offset}, State) ->
     {Transfer, Sends} = peace_transfer:request(Peer, Id, Offset, State#state.transfer),
     _ = ?COUNT(chunks_requested),
     send_transfer_msgs(Sends, State#state{transfer = Transfer}).
@@ -630,7 +651,7 @@ handle_transfer_msg(Peer, {request, Id, Offset}, State) ->
 %% arrived.
 install_received(none, _Peer, State) ->
     State;
-install_received(Install = {install, _Index, _Snapshot}, Peer, State) ->
+install_received(Install = #install{}, Peer, State) ->
     _ = ?COUNT(snapshots_received),
     handle_event({msg, Peer, Install}, State).
 
@@ -913,10 +934,10 @@ drain(0, State) ->
 drain(Remaining, State = #state{core = Core, versions = {Min, Max}, writer = Writer}) ->
     Member = peace_core:id(Core),
     receive
-        {peace_msg, Version, Range, Peer, Dest, Body}
+        #peace_msg{version = Version, range = Range, from = Peer, to = Dest, body = Body}
                 when Dest =:= Member, is_integer(Version), Version >= Min, Version =< Max ->
             drain(Remaining - 1, step_drained_msg(Version, Range, Peer, Body, State));
-        {written, Pid, Seq} when Pid =:= Writer ->
+        #written{writer = Pid, seq = Seq} when Pid =:= Writer ->
             drain(Remaining, writes_returned(Seq, State));
         {'$gen_call', From, {value, Value}} ->
             drain_request({value, From, Value}, Remaining, State);
@@ -1094,8 +1115,7 @@ perform_without_wait(Write, Effects, State) ->
 %% Returns the `accept' messages and the other effects, both in order.
 split_accepts([], Accepts, Others) ->
     {lists:reverse(Accepts), lists:reverse(Others)};
-split_accepts([Accept = {send, _Peer, {accept, _Epoch, _Indexes, _Stamp}} | Rest], Accepts,
-              Others) ->
+split_accepts([Accept = {send, _Peer, #accept{}} | Rest], Accepts, Others) ->
     split_accepts(Rest, [Accept | Accepts], Others);
 split_accepts([Effect | Rest], Accepts, Others) ->
     split_accepts(Rest, Accepts, [Effect | Others]).
@@ -1152,9 +1172,9 @@ await_writes(State = #state{writer = Writer}) ->
         true ->
             _ = ?PUBLISH(State),
             receive
-                {written, Pid, Seq} when Pid =:= Writer ->
+                #written{writer = Pid, seq = Seq} when Pid =:= Writer ->
                     await_writes(writes_returned(Seq, State));
-                {snapshot_written, Pid} when Pid =:= Writer ->
+                #snapshot_written{writer = Pid} when Pid =:= Writer ->
                     await_writes(drop_stored_snapshot(State))
             end
     end.
@@ -1245,41 +1265,44 @@ coalesce([Effect | Rest], Building, Timers, Coalesced) ->
 %% Whether a message continues the message that is being built for the same
 %% peer, starts a message that later messages can continue, or does neither.
 %% `Built' is `none' if no message is being built for the peer.
-relation_to_built_msg({propose, Epoch, _, _, _}, {propose, BuiltEpoch, _, _, _})
+relation_to_built_msg(#propose{epoch = Epoch}, #built_propose{epoch = BuiltEpoch})
         when Epoch =:= BuiltEpoch ->
     continues;
-relation_to_built_msg({accept, Epoch, _, _}, {accept, BuiltEpoch, _, _})
+relation_to_built_msg(#accept{epoch = Epoch}, #built_accept{epoch = BuiltEpoch})
         when Epoch =:= BuiltEpoch ->
     continues;
-relation_to_built_msg({propose, _Epoch, _Entries, _Commit, _Stamp}, _Built) ->
+relation_to_built_msg(#propose{}, _Built) ->
     starts;
-relation_to_built_msg({accept, _Epoch, _Indexes, _Stamp}, _Built) ->
+relation_to_built_msg(#accept{}, _Built) ->
     starts;
 relation_to_built_msg(_Msg, _Built) ->
     neither.
 
-%% A message that is being built has the form of the message. In place of
-%% the entries or the indexes, it holds the entries or the indexes of each
-%% message that was added, newest first.
-start_built_msg({propose, Epoch, Entries, Commit, Stamp}) ->
-    {propose, Epoch, [Entries], Commit, Stamp};
-start_built_msg({accept, Epoch, Indexes, Stamp}) ->
-    {accept, Epoch, [Indexes], Stamp}.
+start_built_msg(#propose{epoch = Epoch, entries = Entries, commit_index = Commit, stamp = Stamp}) ->
+    #built_propose{epoch = Epoch, parts = [Entries], commit_index = Commit, stamp = Stamp};
+start_built_msg(#accept{epoch = Epoch, indexes = Indexes, stamp = Stamp}) ->
+    #built_accept{epoch = Epoch, parts = [Indexes], stamp = Stamp}.
 
-extend_built_msg({propose, Epoch, Entries, Commit, Stamp}, {propose, _, Parts, BuiltCommit, _}) ->
-    {propose, Epoch, [Entries | Parts], max(Commit, BuiltCommit), Stamp};
-extend_built_msg({accept, Epoch, Indexes, Stamp}, {accept, _, Parts, BuiltStamp}) ->
-    {accept, Epoch, [Indexes | Parts], max(Stamp, BuiltStamp)}.
+%% The `propose' keeps the clock reading of the newest message. The `accept'
+%% keeps the latest clock reading that it echoes.
+extend_built_msg(#propose{entries = Entries, commit_index = Commit, stamp = Stamp}, Built = #built_propose{}) ->
+    #built_propose{parts = Parts, commit_index = BuiltCommit} = Built,
+    Built#built_propose{parts = [Entries | Parts], commit_index = max(Commit, BuiltCommit), stamp = Stamp};
+extend_built_msg(#accept{indexes = Indexes, stamp = Stamp}, Built = #built_accept{}) ->
+    #built_accept{parts = Parts, stamp = BuiltStamp} = Built,
+    Built#built_accept{parts = [Indexes | Parts], stamp = max(Stamp, BuiltStamp)}.
 
 %% Adds the message that is being built for `Peer', if any, to `Coalesced'.
 close_built_msg(_Peer, none, Coalesced) ->
     Coalesced;
-close_built_msg(Peer, {propose, Epoch, Parts, Commit, Stamp}, Coalesced) ->
+close_built_msg(Peer, Built = #built_propose{parts = Parts}, Coalesced) ->
+    #built_propose{epoch = Epoch, commit_index = Commit, stamp = Stamp} = Built,
     Entries = lists:append(lists:reverse(Parts)),
-    [{send, Peer, {propose, Epoch, Entries, Commit, Stamp}} | Coalesced];
-close_built_msg(Peer, {accept, Epoch, Parts, Stamp}, Coalesced) ->
+    Propose = #propose{epoch = Epoch, entries = Entries, commit_index = Commit, stamp = Stamp},
+    [{send, Peer, Propose} | Coalesced];
+close_built_msg(Peer, #built_accept{epoch = Epoch, parts = Parts, stamp = Stamp}, Coalesced) ->
     Indexes = lists:append(lists:reverse(Parts)),
-    [{send, Peer, {accept, Epoch, Indexes, Stamp}} | Coalesced].
+    [{send, Peer, #accept{epoch = Epoch, indexes = Indexes, stamp = Stamp}} | Coalesced].
 
 close_built_msgs([], Coalesced) ->
     Coalesced;
@@ -1352,7 +1375,7 @@ perform_effects([], State) ->
 perform_effects([Effect | Rest], State) ->
     perform_effects(Rest, perform_effect(Effect, State)).
 
-perform_effect({send, Member, {install, Index, Snapshot}}, State) ->
+perform_effect({send, Member, #install{index = Index, snapshot = Snapshot}}, State) ->
     offer_snapshot(Member, Index, Snapshot, State);
 perform_effect({send, {any, Address}, Msg}, State) ->
     send_envelope(peace_msg, Address, any, Msg, State);
@@ -1391,7 +1414,7 @@ start_encoder(Index, Snapshot, State = #state{transfer = Transfer}) ->
     ChunkBytes = peace_transfer:chunk_bytes(Transfer),
     {_Pid, Monitor} = erlang:spawn_monitor(fun() ->
         {Chunks, Size} = peace_chunks:encode(Snapshot, ChunkBytes),
-        Server ! {peace_encoded, Index, Chunks, Size, peace_chunks:crc(Chunks)}
+        Server ! #peace_encoded{index = Index, chunks = Chunks, size = Size, crc = peace_chunks:crc(Chunks)}
     end),
     State#state{encoder = Monitor}.
 
@@ -1408,17 +1431,17 @@ send_msg(Member, Msg, State) ->
 
 %% Whether a message states a promise, an acceptance or a proposal, or asks
 %% for one.
-is_gated_msg({prepare, _Epoch, _From}) ->
+is_gated_msg(#prepare{}) ->
     true;
-is_gated_msg({promise, _Epoch, _Entries, _SnapshotIndex}) ->
+is_gated_msg(#promise{}) ->
     true;
-is_gated_msg({propose, _Epoch, _Entries, _Commit, _Stamp}) ->
+is_gated_msg(#propose{}) ->
     true;
-is_gated_msg({accept, _Epoch, _Indexes, _Stamp}) ->
+is_gated_msg(#accept{}) ->
     true;
-is_gated_msg({prevote, _Epoch}) ->
+is_gated_msg(#prevote{}) ->
     true;
-is_gated_msg({prevote_ok, _Epoch}) ->
+is_gated_msg(#prevote_ok{}) ->
     true;
 is_gated_msg(_Msg) ->
     false.
@@ -1432,7 +1455,7 @@ is_gated_msg(_Msg) ->
 reply_to_client(undefined, _Reply) ->
     ok;
 reply_to_client({peace_session, Pid, Label}, Reply) ->
-    _ = (catch erlang:send(Pid, {peace_session_reply, Label, Reply}, [noconnect])),
+    _ = (catch erlang:send(Pid, #peace_session_reply{label = Label, reply = Reply}, [noconnect])),
     ok;
 reply_to_client(From, Reply) ->
     gen_server:reply(From, Reply),
@@ -1471,10 +1494,6 @@ perform_machine_effects([{mod_call, Module, Function, Args} | Rest]) ->
 perform_machine_effects([_Unknown | Rest]) ->
     perform_machine_effects(Rest).
 
-%% This function does not walk the list with a recursion of its own.
-%% `peace_transfer' declares the receiver of a message as
-%% `peace:server_id()', but the receiver is a member. Dialyzer reports the
-%% call to `peace_core:address/1' when it can follow the type to that call.
 send_transfer_msgs(Sends, State) ->
     lists:foldl(fun send_transfer_msg/2, State, Sends).
 
@@ -1483,10 +1502,16 @@ send_transfer_msg({send, Member, Msg}, State) ->
 
 %% Sends a message of the protocol or of a snapshot transfer to the server
 %% at `Address', in the version for that server. See `peace_wire'.
-send_envelope(Tag, Address, Dest, Msg, State = #state{core = Core, versions = Versions}) ->
+send_envelope(Kind, Address, Dest, Msg, State = #state{core = Core, versions = Versions}) ->
     Version = version_for(Address, State),
     Body = peace_wire:encode(Version, Msg),
-    send_noconnect(Address, {Tag, Version, Versions, peace_core:id(Core), Dest, Body}, State).
+    Envelope = envelope(Kind, Version, Versions, peace_core:id(Core), Dest, Body),
+    send_noconnect(Address, Envelope, State).
+
+envelope(peace_msg, Version, Range, From, To, Body) ->
+    #peace_msg{version = Version, range = Range, from = From, to = To, body = Body};
+envelope(peace_chunk, Version, Range, From, To, Body) ->
+    #peace_chunk{version = Version, range = Range, from = From, to = To, body = Body}.
 
 version_for(_Address, #state{choose_version = false, versions = {_Min, Max}}) ->
     Max;

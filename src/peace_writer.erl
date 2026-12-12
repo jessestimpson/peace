@@ -12,7 +12,7 @@
 %%
 %% == Group commit ==
 %%
-%% A write is a cast `{write, Seq, Batch}'. `Seq' is a sequence number that
+%% A write is a cast `#write{seq, batch}'. `seq' is a sequence number that
 %% the server assigns. When this process takes a write from its mailbox, it
 %% also takes every other write that is already in the mailbox. It merges
 %% the batches and calls the backend once. One sync therefore serves every
@@ -20,18 +20,18 @@
 %% that wait is bounded by the number that arrive during one sync. A limit
 %% on the number of writes in one call would let the writes that wait grow
 %% without bound when the disk is slow. After the call returns, this process
-%% sends `{written, self(), Seq}' to the server, where `Seq' is the highest
+%% sends `#written{writer, seq}' to the server, where `seq' is the highest
 %% sequence number in the merged write.
 %%
 %% == Snapshots ==
 %%
-%% A snapshot is a cast `{snapshot, Batch}'. The batch holds only the
+%% A snapshot is a cast `#snapshot{batch}'. The batch holds only the
 %% snapshot, and it has no sequence number. This process stores the
 %% snapshot in steps, if the backend supports that (see `peace_storage').
 %% Between two steps, this process performs the writes that are in the
 %% mailbox. A large snapshot therefore does not delay the acceptances of
 %% the server. After the snapshot is stored, this process sends
-%% `{snapshot_written, self()}' to the server.
+%% `#snapshot_written{writer}' to the server.
 %%
 %% The writes that are performed between two steps were sent after the
 %% snapshot. `peace_core' guarantees that every index under a snapshot was
@@ -59,6 +59,7 @@
 -behaviour(gen_server).
 
 -include("peace_eta.hrl").
+-include("peace_msg.hrl").
 
 -export([start_link/3, write/3, snapshot/2, stop/1, name/1, merge/1]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
@@ -105,18 +106,18 @@ start_link_after_stop(OldPid, Id, Mod, Args) ->
     end.
 
 %% @doc Sends a write. The storage process answers with
-%% `{written, Pid, Seq}' after the write, and every write before it, has
+%% `#written{}' after the write, and every write before it, has
 %% returned.
 -spec write(pid(), non_neg_integer(), peace_storage:batch()) -> ok.
 write(Pid, Seq, Batch) ->
-    gen_server:cast(Pid, {write, Seq, Batch}).
+    gen_server:cast(Pid, #write{seq = Seq, batch = Batch}).
 
 %% @doc Sends a snapshot. `Batch' holds only the key `snapshot'. The
-%% storage process answers with `{snapshot_written, Pid}' after the
+%% storage process answers with `#snapshot_written{}' after the
 %% snapshot is stored.
 -spec snapshot(pid(), peace_storage:batch()) -> ok.
 snapshot(Pid, Batch) ->
-    gen_server:cast(Pid, {snapshot, Batch}).
+    gen_server:cast(Pid, #snapshot{batch = Batch}).
 
 %% @doc Closes the backend and stops the storage process.
 -spec stop(pid()) -> ok.
@@ -148,9 +149,9 @@ handle_call(stored, _From, {failed, Reason}) ->
 handle_call(_Other, _From, State) ->
     {reply, {error, unknown_call}, State}.
 
-handle_cast({write, Seq, Batch}, State) ->
+handle_cast(#write{seq = Seq, batch = Batch}, State) ->
     write_groups(take_writes([{Seq, [Batch]}]), State);
-handle_cast({snapshot, Batch}, State = #state{mod = Mod, storage = Storage}) ->
+handle_cast(#snapshot{batch = Batch}, State = #state{mod = Mod, storage = Storage}) ->
     snapshot_step(catch peace_storage:snapshot_begin(Mod, Batch, Storage), State);
 handle_cast(_Other, State) ->
     {noreply, State}.
@@ -167,7 +168,7 @@ terminate(_Reason, _State) ->
 %% Handles the result of one step of a snapshot. Before the next step, this
 %% function performs the writes that are in the mailbox.
 snapshot_step({done, Storage}, State = #state{server = Server}) ->
-    Server ! {snapshot_written, self()},
+    Server ! #snapshot_written{writer = self()},
     {noreply, State#state{storage = Storage}};
 snapshot_step({more, Storage}, State = #state{mod = Mod}) ->
     case write_groups(take_writes([]), State#state{storage = Storage}) of
@@ -190,7 +191,7 @@ write_groups([{LastSeq, Batches} | Groups], State) ->
     #state{server = Server, mod = Mod, storage = Storage} = State,
     try peace_storage:write(Mod, merge(Batches), Storage) of
         {ok, WrittenStorage} ->
-            Server ! {written, self(), LastSeq},
+            Server ! #written{writer = self(), seq = LastSeq},
             write_groups(Groups, State#state{storage = WrittenStorage});
         {error, Reason} ->
             {stop, {shutdown, {storage_failed, Reason}}, State}
@@ -209,7 +210,7 @@ write_groups([{LastSeq, Batches} | Groups], State) ->
 %% the batches of each group are in reverse order.
 take_writes(ReversedGroups) ->
     receive
-        {'$gen_cast', {write, Seq, Batch}} ->
+        {'$gen_cast', #write{seq = Seq, batch = Batch}} ->
             take_writes(add_write(Seq, Batch, ReversedGroups))
     after 0 ->
         groups_in_sent_order(ReversedGroups, [])

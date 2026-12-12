@@ -9,16 +9,16 @@
 %% A server sends three kinds of message to another server:
 %%
 %% <ul>
-%% <li>`{peace_msg, Version, Range, From, To, Body}' - a message of the
+%% <li>`#peace_msg{version, range, from, to, body}' - a message of the
 %%   protocol.</li>
-%% <li>`{peace_chunk, Version, Range, From, To, Body}' - a message of a
+%% <li>`#peace_chunk{version, range, from, to, body}' - a message of a
 %%   snapshot transfer.</li>
-%% <li>`{peace_versions, Range, From}' - an answer to a message that the
+%% <li>`#peace_versions{range, from}' - an answer to a message that the
 %%   server dropped because of the version of the message.</li>
 %% </ul>
 %%
-%% `Version' is the version of `Body'. `Range' is the range of the server
-%% that sent the message. The envelope is the same in every version. Only
+%% The records are in `peace_msg.hrl'. `version' is the version of `body'.
+%% `range' is the range of the server that sent the message. The envelope is the same in every version. Only
 %% `Body' depends on the version.
 %%
 %% == The choice of a version ==

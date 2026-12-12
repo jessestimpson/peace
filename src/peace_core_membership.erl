@@ -28,6 +28,7 @@
 -module(peace_core_membership).
 
 -include("peace_core.hrl").
+-include("peace_msg.hrl").
 
 -export([
     first_snapshot/3,
@@ -201,7 +202,8 @@ ask_for_config(_Leader, _LeaderCommit, _Core) ->
 config_request(Peer, Core = #core{role = leader, commit_index = Commit, configs = Configs}) ->
     case lists:member(Peer, peace_core:members(Core)) of
         true ->
-            {Core, [{send, Peer, {config, Commit, peace_core_config:applied(Configs)}}]};
+            Config = #config{index = Commit, config = peace_core_config:applied(Configs)},
+            {Core, [{send, Peer, Config}]};
         false ->
             {Core, []}
     end;
@@ -423,11 +425,11 @@ replace_request(_Peer, Core) ->
 challenge(Peer, Core = #core{use_challenge = false, verified = Verified}) ->
     {Core#core{verified = Verified#{peace_core_config:address(Peer) => Peer}}, []};
 challenge(Peer, Core = #core{challenges = Challenges}) when is_map_key(Peer, Challenges) ->
-    {Core, [{send, Peer, {challenge, maps:get(Peer, Challenges)}}]};
+    {Core, [{send, Peer, #challenge{nonce = maps:get(Peer, Challenges)}}]};
 challenge(Peer, Core = #core{epoch = Epoch, challenge_count = Count, challenges = Challenges}) ->
     Nonce = {Epoch, Count + 1},
     Challenged = Core#core{challenge_count = Count + 1, challenges = Challenges#{Peer => Nonce}},
-    {Challenged, [{send, Peer, {challenge, Nonce}}]}.
+    {Challenged, [{send, Peer, #challenge{nonce = Nonce}}]}.
 
 %% @doc The message `challenge_ok'. The server that asked to replace a
 %% member answered the challenge of this leader.

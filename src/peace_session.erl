@@ -108,6 +108,7 @@
 
 -include("peace.hrl").
 -include("peace_eta.hrl").
+-include("peace_msg.hrl").
 
 -export([start_link/2, stop/1, call/3, cast/2]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
@@ -268,7 +269,7 @@ enqueue(WaitingValue, State = #state{waiting = Waiting}) ->
 handle_cast(_Other, State) ->
     {noreply, State}.
 
-handle_info({peace_session_reply, {Incarnation, Round, Seq}, Result}, State) when
+handle_info(#peace_session_reply{label = {Incarnation, Round, Seq}, reply = Result}, State) when
     Incarnation =:= State#state.incarnation
 ->
     case is_map_key(Seq, State#state.pending) of
