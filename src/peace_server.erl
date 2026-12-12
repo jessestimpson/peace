@@ -18,16 +18,16 @@
 %% `perform/2' states which effects depend on which writes.
 %%
 %% This module handles the events that are in the mailbox as a group and
-%% sends one storage write for the group to `peace_writer'. See `event/2'.
-%% This module does not wait for the write, except for a write that
-%% contains a promise.
+%% sends one storage write for the group to `peace_writer'. See
+%% `handle_event/2'. This module does not wait for the write, except for a
+%% write that contains a promise.
 %%
 %% This module sends a snapshot to another server in chunks, and gives a
 %% snapshot that arrived in chunks to `peace_core' as one `install'
 %% message. See `peace_transfer'.
 %%
 %% If the storage backend fails to open or to write, the server stops and
-%% is not restarted. See `persist/2'.
+%% is not restarted. See `start_writer/2' and "Failure" in `peace_writer'.
 -module(peace_server).
 
 -behaviour(gen_server).
@@ -44,29 +44,17 @@
 -export([coalesce/1, merge_batches/1]).
 -endif.
 
-%% In a simulated run, this macro writes one line to the run's log for each
-%% event that this server handles.
 -ifdef(DST).
--define(TRACE(Event, Core),
+%% In a simulated run, this macro writes one line to the log of the run for
+%% each event that this server handles.
+-define(LOG_EVENT(Event, Core),
     ?ETA_LOG({peace, peace_core:id(Core), log_event(Event), peace_core:role(Core)})
 ).
-log_event({msg, Peer, Msg}) when is_atom(Msg) -> {msg, Peer, Msg};
-log_event({msg, Peer, Msg}) -> {msg, Peer, element(1, Msg)};
-log_event({value, _From, _Value}) -> value;
-log_event({value, _From, _Value, _Session}) -> value;
-log_event({query, _From, _Fun}) -> query;
-log_event({reconfigure, _From, _New}) -> reconfigure;
-log_event({form, _From, _New}) -> form;
-log_event({form, _From, _New, _MState}) -> form;
-log_event({activate, _From}) -> activate;
-log_event({gate, Open}) -> {gate, Open};
-log_event({replace, _From, _News}) -> replace;
-log_event(Event) -> Event.
-%% A simulated run reads the state that a server published when its last
-%% callback returned. `await/1' waits inside a callback while the storage
-%% process writes. This macro publishes the state before the wait, so that
-%% a check that runs during the wait compares the disk with the state that
-%% the write belongs to.
+%% A simulated run reads the state that a server published when the last
+%% callback of the server returned. `await_writes/1' waits inside a callback
+%% while the storage process writes. This macro publishes the state before
+%% the wait, so that a check that runs during the wait compares the disk
+%% with the state that the write belongs to.
 -define(PUBLISH(State),
     put(eta_observe:key(), #{
         core => State#state.core,
@@ -80,47 +68,55 @@ log_event(Event) -> Event.
 %% eta without the harness of peace.
 -define(COUNT(Key),
     case ets:whereis(peace_dst_stats) of
-        undefined -> ok;
-        _ -> _ = ets:update_counter(peace_dst_stats, Key, 1, {Key, 0}), ok
+        undefined ->
+            ok;
+        _ ->
+            _ = ets:update_counter(peace_dst_stats, Key, 1, {Key, 0}),
+            ok
     end
 ).
 -else.
 -define(COUNT(Key), ok).
 -define(PUBLISH(State), ok).
--define(TRACE(Event, Core), ok).
+-define(LOG_EVENT(Event, Core), ok).
 -endif.
 
-%% The maximum number of events in one group. See `event/2'.
+%% The maximum number of events in one group. See `handle_event/2'.
 -define(MAX_GROUP, 256).
 
 -record(state, {
     core :: peace_core:core(),
-    %% The rate of this server's clock, as a fraction. See `clock_rate/1'.
-    clock = {1, 1} :: {pos_integer(), pos_integer()},
+    %% The steps of the group of events that this server handles, newest
+    %% first. See `handle_event/2'.
+    steps = [] :: [core_step()],
+    %% The rate of the clock of this server, as a fraction. See
+    %% `clock_rate/1'.
+    clock_rate = {1, 1} :: {pos_integer(), pos_integer()},
     %% The storage process. See `peace_writer'.
     writer :: pid(),
-    %% `seq' is the sequence number of the last write that was sent to the
-    %% storage process. `done' is the sequence number of the last write
-    %% that has returned. `inflight' holds the writes between the two, in
-    %% order.
-    seq = 0 :: non_neg_integer(),
-    done = 0 :: non_neg_integer(),
+    %% `sent_seq' is the sequence number of the last write that was sent to
+    %% the storage process. `returned_seq' is the sequence number of the
+    %% last write that has returned. `inflight' holds the writes between the
+    %% two, in order.
+    sent_seq = 0 :: non_neg_integer(),
+    returned_seq = 0 :: non_neg_integer(),
     inflight = [] :: [{pos_integer(), peace_storage:batch()}],
     %% The snapshots that were sent to the storage process and that are not
     %% yet stored, in order. A snapshot has no sequence number. See
-    %% `submit/2'.
+    %% `send_write/2'.
     snapshots = [] :: [peace_storage:batch()],
     %% The `accept' messages that wait for a write. Each element holds the
     %% sequence number of the write and the effects, in order.
-    held = [] :: [{pos_integer(), [peace_core:effect()]}],
+    held_accepts = [] :: [{pos_integer(), [peace_core:effect()]}],
     election_ms :: pos_integer(),
     heartbeat_ms :: pos_integer(),
     timers = #{} :: #{election | heartbeat => reference()},
-    %% The nodes to which a connection attempt is in progress. See `send/3'.
+    %% The nodes to which a connection attempt is in progress. See
+    %% `send_noconnect/3'.
     connecting = #{} :: #{node() => reference()},
     %% The `stored' events of the writes that have returned and that
-    %% `peace_core' has not yet handled. See `event/2'.
-    stored = [] :: [peace_core:event()],
+    %% `peace_core' has not yet handled. See `handle_event/2'.
+    stored_events = [] :: [peace_core:event()],
     %% The snapshots that this server sends and receives in chunks. See
     %% `peace_transfer'.
     transfer :: peace_transfer:t(),
@@ -135,18 +131,19 @@ log_event(Event) -> Event.
     backlog_len = 0 :: non_neg_integer(),
     %% Whether a `peace_backlog' message to this process is in the mailbox.
     backlog_note = false :: boolean(),
-    %% The range of message versions that this server handles, and the
-    %% range of each server from which this server has received an
-    %% envelope, by address. See `peace_wire'.
+    %% `versions' is the range of message versions that this server
+    %% handles. `peer_versions' holds the range of each server from which
+    %% this server has received an envelope, by address. See `peace_wire'.
     versions :: peace_wire:range(),
-    peers = #{} :: #{term() => peace_wire:range()},
-    %% False only in a test build with the planted bug
-    %% `unsafe_send_latest': this server sends every message in its latest
-    %% version.
-    agree = true :: boolean(),
+    peer_versions = #{} :: #{term() => peace_wire:range()},
+    %% Whether this server sends a message in a version that the receiver
+    %% handles. This field is false only in a test build with the planted
+    %% bug `unsafe_send_latest'. This server then sends every message in the
+    %% latest version of this server.
+    choose_version = true :: boolean(),
     %% The versions of messages that this server has refused, with the node
     %% that sent them. See "Versions".
-    refused = #{} :: #{{node(), term()} => true},
+    refused_versions = #{} :: #{{node(), term()} => true},
     %% The gate of this server, and whether the gate was open when this
     %% server last called it. See "The gate".
     gate :: undefined | {module(), atom(), [term()]},
@@ -164,14 +161,26 @@ log_event(Event) -> Event.
 %%   - the core state after the event, and
 %%   - the effects. The step is reported before the effects are performed.
 -type step() ::
-    {peace:server_id(), init | peace_core:event(), undefined | peace_core:core(), peace_core:core(), [
-        peace_core:effect()
-    ]}
+    {
+        peace:server_id(),
+        init | peace_core:event(),
+        undefined | peace_core:core(),
+        peace_core:core(),
+        [peace_core:effect()]
+    }
     | {performed, peace:server_id()}.
 
-%% ---------------------------------------------------------------------------
-%% API
-%% ---------------------------------------------------------------------------
+%% A step as `step_core/2' records it. The id of such a step is the member.
+%% The type `step()' declares the id as `peace:server_id()', which is true
+%% only for the `init' step.
+-type core_step() ::
+    {
+        peace:member(),
+        peace_core:event(),
+        peace_core:core(),
+        peace_core:core(),
+        [peace_core:effect()]
+    }.
 
 -spec start_link(peace:server_config()) -> {ok, pid()} | {error, term()}.
 start_link(Config = #{id := {Name, _Node}}) ->
@@ -183,22 +192,45 @@ start_link(Config = #{id := {Name, _Node}}) ->
 start(Config = #{id := {Name, _Node}}) ->
     gen_server:start({local, Name}, ?MODULE, Config, []).
 
-%% ---------------------------------------------------------------------------
-%% gen_server
-%% ---------------------------------------------------------------------------
-
 init(Config = #{id := Id}) ->
     ?ETA_LABEL(Id),
     case check_lease(Config) of
         ok ->
-            {StorageMod, StorageArgs} = maps:get(storage, Config, default_storage()),
-            case peace_writer:start_link(Id, StorageMod, StorageArgs) of
-                {ok, Writer, Stored} -> identify(Config, Writer, Stored);
-                {error, Reason} -> {stop, {storage_failed, Reason}}
-            end;
+            start_writer(Id, Config);
         {error, Reason} ->
             {stop, Reason}
     end.
+
+%% The quorum system is checked when the cluster is formed and when the
+%% members change. See `form/4' and `reconfigure/3' in `peace_core_membership'.
+%%
+%% The limit of the read lease is not needed for safety. With a longer
+%% lease, a follower would still be bound by the lease when the election
+%% timeout of the follower expired, and the follower would only wait again.
+check_lease(Config = #{read_lease_ms := LeaseMs}) ->
+    ElectionMs = maps:get(election_timeout_ms, Config, ?DEFAULT_ELECTION_TIMEOUT_MS),
+    case is_integer(LeaseMs) andalso LeaseMs >= 1 andalso LeaseMs =< ElectionMs of
+        true ->
+            ok;
+        false ->
+            {error, {read_lease_must_not_exceed_election_timeout, LeaseMs, ElectionMs}}
+    end;
+check_lease(_Config) ->
+    ok.
+
+start_writer(Id, Config) ->
+    {StorageMod, StorageArgs} = maps:get(storage, Config, default_storage()),
+    case peace_writer:start_link(Id, StorageMod, StorageArgs) of
+        {ok, Writer, Opened} ->
+            identify(Config, Writer, Opened);
+        {error, Reason} ->
+            {stop, {storage_failed, Reason}}
+    end.
+
+%% The default backend is the write-ahead log, in the directory that the
+%% application environment variable `data_dir' names.
+default_storage() ->
+    {peace_storage_wal, #{dir => application:get_env(peace, data_dir, "peace_data")}}.
 
 %% == Member identity ==
 %%
@@ -287,181 +319,197 @@ init(Config = #{id := Id}) ->
 %%
 %% The requests of a client, which are `gen_server' calls and casts, have
 %% no version.
-identify(Config = #{id := Id = {Name, Node}}, Writer, Stored0) ->
-    Stored = maps:remove(incarnation, Stored0),
-    Blank = maps:without([meta], Stored) =:= #{} orelse maps:without([meta], Stored) =:= #{entries => #{}},
+identify(Config = #{id := {Name, Node}}, Writer, Opened) ->
+    Stored = maps:remove(incarnation, Opened),
     case Stored of
-        #{meta := #{node := Node, format := Format}} when Format > ?STORED_FORMAT ->
-            %% A later version of peace wrote the data.
+        #{meta := #{node := StoredNode, format := Format}}
+                when StoredNode =:= Node, Format > ?STORED_FORMAT ->
             {stop, {stored_format, Format, ?STORED_FORMAT}};
-        #{meta := #{node := Node, incarnation := Incarnation}} ->
-            init(Config#{member => {Name, Node, Incarnation}}, Writer, Stored);
-        #{meta := #{node := Other}} ->
-            {stop, {stored_state_of_another_node, Other}};
-        _ when not Blank ->
-            {stop, stored_state_without_incarnation};
-        _ ->
-            Incarnation =
-                case Stored0 of
-                    #{incarnation := Supplied} -> Supplied;
-                    #{} -> new_incarnation(Config)
-                end,
-            Meta = #{node => Node, incarnation => Incarnation, format => ?STORED_FORMAT},
-            %% The incarnation is stored before this server handles any
-            %% message.
-            ok = peace_writer:write(Writer, 0, #{meta => Meta}),
-            receive
-                {written, Writer, 0} -> ok
-            end,
-            case maps:get(rejoin, Config, []) of
-                [] ->
-                    logger:notice("peace server ~p started without stored state and has no configuration", [Id]);
-                Rejoin ->
-                    logger:notice(
-                        "peace server ~p started without stored state and asks ~p to replace the member at its address",
-                        [Id, Rejoin]
-                    )
-            end,
-            init(Config#{member => {Name, Node, maps:get(incarnation, Meta)}}, Writer, Stored#{meta => Meta})
+        #{meta := #{node := StoredNode, incarnation := Incarnation}} when StoredNode =:= Node ->
+            init_state(Config#{member => {Name, Node, Incarnation}}, Writer, Stored);
+        #{meta := #{node := StoredNode}} ->
+            {stop, {stored_state_of_another_node, StoredNode}};
+        #{} ->
+            create_identity(Config, Writer, Opened)
     end.
+
+%% Creates the identity of a server whose storage holds no identity.
+create_identity(Config = #{id := Id = {Name, Node}}, Writer, Opened) ->
+    Stored = maps:remove(incarnation, Opened),
+    case is_blank(Stored) of
+        false ->
+            {stop, stored_state_without_incarnation};
+        true ->
+            Incarnation = supplied_or_new_incarnation(Opened, Config),
+            Meta = #{node => Node, incarnation => Incarnation, format => ?STORED_FORMAT},
+            ok = store_identity(Writer, Meta),
+            ok = log_start_without_stored_state(Id, maps:get(rejoin, Config, [])),
+            Member = {Name, Node, Incarnation},
+            init_state(Config#{member => Member}, Writer, Stored#{meta => Meta})
+    end.
+
+%% Whether the storage holds no promise, no entry and no snapshot.
+is_blank(Stored) ->
+    Data = maps:remove(meta, Stored),
+    Data =:= #{} orelse Data =:= #{entries => #{}}.
+
+supplied_or_new_incarnation(#{incarnation := Supplied}, _Config) ->
+    Supplied;
+supplied_or_new_incarnation(_Opened, Config) ->
+    new_incarnation(Config).
 
 %% The call to `crypto' is module-qualified, so that a simulation can
 %% substitute a seeded source.
--ifdef(TEST).
+%%
 %% A test build may set `unsafe_fixed_incarnation'. A server then has the
 %% same incarnation after it loses its stored state. This is a planted bug.
-new_incarnation(#{unsafe_fixed_incarnation := true}) -> <<0:128>>;
-new_incarnation(_Config) -> crypto:strong_rand_bytes(16).
+-ifdef(TEST).
+new_incarnation(#{unsafe_fixed_incarnation := true}) ->
+    <<0:128>>;
+new_incarnation(_Config) ->
+    crypto:strong_rand_bytes(16).
 -else.
-new_incarnation(_Config) -> crypto:strong_rand_bytes(16).
+new_incarnation(_Config) ->
+    crypto:strong_rand_bytes(16).
 -endif.
 
-%% The default backend is the write-ahead log, in the directory that the
-%% application environment variable `data_dir' names.
-default_storage() ->
-    {peace_storage_wal, #{dir => application:get_env(peace, data_dir, "peace_data")}}.
+%% The incarnation is stored before this server handles any message.
+store_identity(Writer, Meta) ->
+    ok = peace_writer:write(Writer, 0, #{meta => Meta}),
+    receive
+        {written, Pid, 0} when Pid =:= Writer ->
+            ok
+    end.
 
-init(Config = #{id := Id}, Writer, Stored) ->
-    Clock = clock_rate(Config),
-    {Core, Effects} = peace_core:init(Config, Stored, now_ms(Clock)),
+log_start_without_stored_state(Id, []) ->
+    logger:notice(
+        "peace server ~p started without stored state and has no configuration", [Id]
+    );
+log_start_without_stored_state(Id, Rejoin) ->
+    logger:notice(
+        "peace server ~p started without stored state and asks ~p to replace "
+        "the member at its address",
+        [Id, Rejoin]
+    ).
+
+init_state(Config = #{id := Id}, Writer, Stored) ->
+    ClockRate = clock_rate(Config),
+    {Core, Effects} = peace_core:init(Config, Stored, now_ms(ClockRate)),
     ElectionMs = maps:get(election_timeout_ms, Config, ?DEFAULT_ELECTION_TIMEOUT_MS),
+    ChunkBytes = maps:get(snapshot_chunk_bytes, Config, ?DEFAULT_SNAPSHOT_CHUNK_BYTES),
     State = #state{
         core = Core,
         tracer = tracer(Config),
-        clock = Clock,
+        clock_rate = ClockRate,
         writer = Writer,
-        transfer = peace_transfer:new(
-            maps:get(snapshot_chunk_bytes, Config, ?DEFAULT_SNAPSHOT_CHUNK_BYTES), ElectionMs
-        ),
+        transfer = peace_transfer:new(ChunkBytes, ElectionMs),
         election_ms = ElectionMs,
         heartbeat_ms = maps:get(heartbeat_ms, Config, max(1, ElectionMs div 5)),
         max_mailbox = maps:get(max_mailbox, Config, ?DEFAULT_MAX_MAILBOX),
         versions = peace_wire:range(Config),
-        agree = not ?PLANTED(unsafe_send_latest, Config),
+        choose_version = not ?PLANTED(unsafe_send_latest, Config),
         gate = maps:get(gate, Config, undefined)
     },
-    State1 = perform(Effects, State),
-    ok = trace(State1, {Id, init, undefined, Core, Effects}),
-    {ok, State1}.
+    Started = perform(Effects, State),
+    ok = report_step(Started, {Id, init, undefined, Core, Effects}),
+    {ok, Started}.
+
+-ifdef(TEST).
+%% Read leases assume that the clocks of the servers run at nearly the same
+%% rate. A test build can give a server a clock that runs at a different
+%% rate, to test the margin of that assumption.
+clock_rate(Config) ->
+    maps:get(test_clock_rate, Config, {1, 1}).
+
+%% A test build may supply a function that is called with each step. A test
+%% uses the function to check a run against the model. See
+%% `dst/peace_dst_trace' and `report_step/2'.
+tracer(Config) ->
+    maps:get(test_tracer, Config, undefined).
+-else.
+clock_rate(_Config) ->
+    {1, 1}.
+
+tracer(_Config) ->
+    undefined.
+-endif.
 
 handle_call({value, Value}, From, State) ->
-    {noreply, request({value, From, Value}, State)};
+    {noreply, handle_request({value, From, Value}, State)};
 handle_call({value, Value, Session}, From, State) ->
-    {noreply, request({value, From, Value, Session}, State)};
-handle_call({reconfigure, New}, From, State) ->
-    {noreply, event({reconfigure, From, New}, State)};
-handle_call({form, New}, From, State) ->
-    {noreply, event({form, From, New}, State)};
-handle_call({form, New, {machine_state, MState}}, From, State) ->
-    {noreply, event({form, From, New, {machine_state, MState}}, State)};
+    {noreply, handle_request({value, From, Value, Session}, State)};
+handle_call({reconfigure, NewConfig}, From, State) ->
+    {noreply, handle_event({reconfigure, From, NewConfig}, State)};
+handle_call({form, NewConfig}, From, State) ->
+    {noreply, handle_event({form, From, NewConfig}, State)};
+handle_call({form, NewConfig, {machine_state, MachineState}}, From, State) ->
+    {noreply, handle_event({form, From, NewConfig, {machine_state, MachineState}}, State)};
 handle_call(activate, From, State) ->
-    {noreply, event({activate, From}, State)};
-handle_call({replace, News}, From, State) ->
-    {noreply, event({replace, From, News}, State)};
+    {noreply, handle_event({activate, From}, State)};
+handle_call({replace, NewMembers}, From, State) ->
+    {noreply, handle_event({replace, From, NewMembers}, State)};
 handle_call(identity, _From, State = #state{core = Core}) ->
-    %% The member that this server is, and the configuration in force at
-    %% this server, or `none'.
-    Config =
-        case peace_core:formed(Core) of
-            true -> peace_core:config(Core);
-            false -> none
-        end,
-    {reply, {ok, peace_core:id(Core), Config}, State};
-handle_call({consistent_query, Fun}, From, State) ->
-    {noreply, request({query, From, Fun}, State)};
-handle_call({local_query, Fun}, _From, State = #state{core = Core}) ->
-    Reply =
-        try
-            {ok, Fun(peace_core:machine_state(Core)), peace_core:address(peace_core:leader(Core))}
-        catch
-            Class:Reason -> {error, {query_failed, Class, Reason}}
-        end,
-    {reply, Reply, State};
+    {reply, {ok, peace_core:id(Core), config_in_force(Core)}, State};
+handle_call({consistent_query, Query}, From, State) ->
+    {noreply, handle_request({query, From, Query}, State)};
+handle_call({local_query, Query}, _From, State = #state{core = Core}) ->
+    {reply, run_local_query(Query, Core), State};
 handle_call(members, _From, State = #state{core = Core}) ->
-    Addresses = lists:usort([peace_core:address(M) || M <- peace_core:members(Core)]),
+    Addresses = lists:usort([peace_core:address(Member) || Member <- peace_core:members(Core)]),
     {reply, {ok, Addresses, peace_core:address(peace_core:leader(Core))}, State};
-handle_call(overview, _From, State = #state{core = Core, versions = Versions, peers = Peers}) ->
+handle_call(overview, _From, State = #state{core = Core}) ->
+    #state{versions = Versions, peer_versions = PeerVersions} = State,
     Overview = peace_core:overview(Core),
-    {reply, Overview#{message_versions => #{own => Versions, peers => Peers}}, State};
+    {reply, Overview#{message_versions => #{own => Versions, peers => PeerVersions}}, State};
 handle_call(_Other, _From, State) ->
     {reply, {error, unknown_call}, State}.
 
+%% Returns the configuration in force at this server, or `none'.
+config_in_force(Core) ->
+    case peace_core:formed(Core) of
+        true ->
+            peace_core:config(Core);
+        false ->
+            none
+    end.
+
+run_local_query(Query, Core) ->
+    try
+        {ok, Query(peace_core:machine_state(Core)), peace_core:address(peace_core:leader(Core))}
+    catch
+        Class:Reason ->
+            {error, {query_failed, Class, Reason}}
+    end.
+
 handle_cast({value, Value}, State) ->
-    {noreply, request({value, undefined, Value}, State)};
+    {noreply, handle_request({value, undefined, Value}, State)};
 handle_cast({value, From = {peace_session, _Pid, _Label}, Value, Session}, State) ->
-    {noreply, request({value, From, Value, Session}, State)};
+    {noreply, handle_request({value, From, Value, Session}, State)};
 handle_cast(trigger_election, State) ->
-    {noreply, event(force_election, State)};
+    {noreply, handle_event(force_election, State)};
 handle_cast(_Other, State) ->
     {noreply, State}.
 
-handle_info(peace_backlog, State0) ->
-    State = State0#state{backlog_note = false},
-    case queue:out(State#state.backlog) of
-        {{value, Event}, Backlog} ->
-            Len = State#state.backlog_len - 1,
-            {noreply, note(event(Event, State#state{backlog = Backlog, backlog_len = Len}))};
-        {empty, _} ->
-            {noreply, State}
-    end;
-handle_info({timeout, Ref, Timer}, State = #state{timers = Timers}) ->
-    case Timers of
-        #{Timer := Ref} ->
-            Event =
-                case Timer of
-                    election -> election_timeout;
-                    heartbeat -> heartbeat_timeout
-                end,
-            {noreply, event(Event, State#state{timers = maps:remove(Timer, Timers)})};
-        _ ->
-            %% The timer was cancelled or replaced after it fired.
-            {noreply, State}
-    end;
-handle_info({Tag, Version, Range, Peer, To, Body}, State0) when Tag =:= peace_msg; Tag =:= peace_chunk ->
-    State = #state{versions = Versions} = learn(Peer, Range, State0),
-    case peace_wire:handles(Version, Versions) of
-        true ->
-            case peace_wire:decode(Version, Body) of
-                {ok, Msg} -> {noreply, received(Tag, Peer, To, Msg, State)};
-                error -> {noreply, State}
-            end;
-        false ->
-            {noreply, refuse_version(Version, Peer, State)}
-    end;
+handle_info(peace_backlog, State) ->
+    {noreply, handle_backlog(State#state{backlog_note = false})};
+handle_info({timeout, Ref, Timer}, State) ->
+    {noreply, handle_timeout(Timer, Ref, State)};
+handle_info(Envelope = {peace_msg, _Version, _Range, _Peer, _Dest, _Body}, State) ->
+    {noreply, handle_envelope(Envelope, State)};
+handle_info(Envelope = {peace_chunk, _Version, _Range, _Peer, _Dest, _Body}, State) ->
+    {noreply, handle_envelope(Envelope, State)};
 handle_info({peace_versions, Range, Peer}, State) ->
-    {noreply, learn(Peer, Range, State)};
-handle_info({written, Writer, Seq}, State = #state{writer = Writer}) ->
-    {noreply, handle_stored(written(Seq, State))};
-handle_info({snapshot_written, Writer}, State = #state{writer = Writer, snapshots = [_Stored | Snapshots]}) ->
-    {noreply, State#state{snapshots = Snapshots}};
-handle_info({peace_encoded, Index, Chunks, Size, Crc}, State = #state{transfer = Transfer0}) ->
-    {Transfer, Sends} = peace_transfer:encoded(Index, Chunks, Size, Crc, Transfer0),
-    {noreply, send_chunks(Sends, State#state{transfer = Transfer})};
-handle_info({'DOWN', Ref, process, _Pid, _Reason}, State = #state{encoder = Ref, transfer = Transfer}) ->
-    %% If the encoding succeeded, the result arrived before this message.
-    {noreply, State#state{encoder = undefined, transfer = peace_transfer:encode_failed(Transfer)}};
-handle_info({'DOWN', Ref, process, _Pid, _Reason}, State = #state{connecting = Connecting}) ->
-    {noreply, State#state{connecting = maps:filter(fun(_Node, R) -> R =/= Ref end, Connecting)}};
+    {noreply, learn_versions(Peer, Range, State)};
+handle_info({written, Pid, Seq}, State = #state{writer = Writer}) when Pid =:= Writer ->
+    {noreply, handle_stored_events(writes_returned(Seq, State))};
+handle_info({snapshot_written, Pid}, State = #state{writer = Writer, snapshots = [_ | _]})
+        when Pid =:= Writer ->
+    {noreply, drop_stored_snapshot(State)};
+handle_info({peace_encoded, Index, Chunks, Size, Crc}, State) ->
+    {Transfer, Sends} = peace_transfer:encoded(Index, Chunks, Size, Crc, State#state.transfer),
+    {noreply, send_transfer_msgs(Sends, State#state{transfer = Transfer})};
+handle_info({'DOWN', Monitor, process, _Pid, _Reason}, State) ->
+    {noreply, handle_down(Monitor, State)};
 handle_info(_Other, State) ->
     {noreply, State}.
 
@@ -469,105 +517,145 @@ terminate(_Reason, #state{writer = Writer}) ->
     _ = (catch peace_writer:stop(Writer)),
     ok.
 
-%% ---------------------------------------------------------------------------
-%% Internals
-%% ---------------------------------------------------------------------------
+%% Handles the oldest request of the backlog. See "The mailbox limit".
+handle_backlog(State = #state{backlog_len = 0}) ->
+    State;
+handle_backlog(State = #state{backlog = Backlog, backlog_len = Length}) ->
+    {{value, Request}, Rest} = queue:out(Backlog),
+    Popped = State#state{backlog = Rest, backlog_len = Length - 1},
+    send_backlog_note(handle_event(Request, Popped)).
 
-%% The quorum system is checked when the cluster is formed and when the
-%% members change. See `form/3' and `reconfigure/3' in `peace_core'.
-check_lease(Config) ->
-    Election = maps:get(election_timeout_ms, Config, ?DEFAULT_ELECTION_TIMEOUT_MS),
-    case Config of
-        %% This limit is not needed for safety. With a longer lease, a
-        %% follower would still be bound by the lease when its election
-        %% timeout expired, and the follower would only wait again.
-        #{read_lease_ms := Lease} when not is_integer(Lease); Lease < 1; Lease > Election ->
-            {error, {read_lease_must_not_exceed_election_timeout, Lease, Election}};
-        _ ->
-            ok
+%% A timer that was cancelled or replaced after it fired is not in `timers'
+%% with the reference of the message.
+handle_timeout(Timer, Ref, State = #state{timers = Timers}) ->
+    case maps:find(Timer, Timers) =:= {ok, Ref} of
+        true ->
+            handle_event(timeout_event(Timer), State#state{timers = maps:remove(Timer, Timers)});
+        false ->
+            State
     end.
 
-%% Handles a message that was decoded.
-received(peace_msg, Peer, To, Msg, State) ->
-    case for_me(To, Msg, State) of
-        true -> event({msg, Peer, Msg}, State);
-        false -> State
-    end;
-received(peace_chunk, Peer, To, Chunk, State = #state{core = Core}) ->
-    case To =:= peace_core:id(Core) of
-        true -> chunk(Peer, Chunk, State);
-        %% The chunk is for another incarnation of this server.
-        false -> State
-    end.
+timeout_event(election) ->
+    election_timeout;
+timeout_event(heartbeat) ->
+    heartbeat_timeout.
 
-%% Records the range of message versions of the server that sent an
-%% envelope.
-learn(Peer, Range = {Min, Max}, State = #state{peers = Peers}) when
-    is_integer(Min), is_integer(Max), 0 < Min, Min =< Max
-->
-    Address = peace_core:address(Peer),
-    case Peers of
-        #{Address := Range} -> State;
-        #{} -> State#state{peers = Peers#{Address => Range}}
-    end;
-learn(_Peer, _Range, State) ->
-    State.
+%% Handles an envelope that holds a message of the protocol or of a
+%% snapshot transfer. See `peace_wire'.
+handle_envelope({Tag, Version, Range, Peer, Dest, Body}, State) ->
+    Learned = learn_versions(Peer, Range, State),
+    case peace_wire:handles(Version, Learned#state.versions) of
+        true ->
+            case peace_wire:decode(Version, Body) of
+                {ok, Msg} ->
+                    handle_decoded(Tag, Peer, Dest, Msg, Learned);
+                error ->
+                    Learned
+            end;
+        false ->
+            refuse_version(Version, Peer, Learned)
+    end.
 
 %% Drops a message of a version that this server does not handle, and
 %% tells the sender the range of this server. The warning is logged once
 %% for each node and version.
-refuse_version(Version, Peer, State0 = #state{refused = Refused, core = Core, versions = Versions}) ->
-    {Node, State} =
-        case peace_core:address(Peer) of
-            Address = {_Name, PeerNode} ->
-                {PeerNode, send(Address, {peace_versions, Versions, peace_core:id(Core)}, State0)};
-            _ ->
-                {undefined, State0}
-        end,
+refuse_version(Version, Peer, State) ->
+    Address = peace_core:address(Peer),
+    Told = send_versions(Address, State),
     _ = ?COUNT(versions_refused),
-    case Refused of
-        #{{Node, Version} := true} ->
+    warn_of_refused_version(Version, node_of_address(Address), Told).
+
+send_versions(Address = {_Name, _Node}, State = #state{core = Core, versions = Versions}) ->
+    send_noconnect(Address, {peace_versions, Versions, peace_core:id(Core)}, State);
+send_versions(_NoAddress, State) ->
+    State.
+
+node_of_address({_Name, Node}) ->
+    Node;
+node_of_address(_NoAddress) ->
+    undefined.
+
+warn_of_refused_version(Version, Node, State = #state{refused_versions = Refused}) ->
+    case is_map_key({Node, Version}, Refused) of
+        true ->
             State;
-        #{} ->
+        false ->
+            #state{core = Core, versions = Versions} = State,
             logger:warning(
                 "peace server ~p drops messages of version ~p from ~p. It handles the versions ~p.",
                 [peace_core:address(peace_core:id(Core)), Version, Node, Versions]
             ),
-            State#state{refused = Refused#{{Node, Version} => true}}
+            State#state{refused_versions = Refused#{{Node, Version} => true}}
     end.
 
-%% Sends a message of the protocol or of a snapshot transfer to the server
-%% at `Address', in the version for that server. See `peace_wire'.
-envelope(Tag, Address, To, Msg, State = #state{core = Core, versions = Versions}) ->
-    Version = version_for(Address, State),
-    send(Address, {Tag, Version, Versions, peace_core:id(Core), To, peace_wire:encode(Version, Msg)}, State).
-
-version_for(_Address, #state{agree = false, versions = {_Min, Max}}) ->
-    Max;
-version_for(Address, #state{versions = Versions, peers = Peers}) ->
-    peace_wire:choose(Versions, maps:get(Address, Peers, undefined)).
-
-%% Handles a message of the protocol that `drain/2' took from the mailbox.
-drained(Version, Range, Peer, Body, State0, Steps) ->
-    State = learn(Peer, Range, State0),
-    case peace_wire:decode(Version, Body) of
-        {ok, Msg} -> step({msg, Peer, Msg}, State, Steps);
-        error -> {State, Steps}
+%% Handles a message that was decoded. A message of a snapshot transfer
+%% with another destination is for another incarnation of this server.
+handle_decoded(peace_msg, Peer, Dest, Msg, State) ->
+    case is_for_this_member(Dest, Msg, State) of
+        true ->
+            handle_event({msg, Peer, Msg}, State);
+        false ->
+            State
+    end;
+handle_decoded(peace_chunk, Peer, Dest, TransferMsg, State = #state{core = Core}) ->
+    case Dest =:= peace_core:id(Core) of
+        true ->
+            handle_transfer_msg(Peer, TransferMsg, State);
+        false ->
+            State
     end.
 
 %% Whether a message is for this incarnation of this server.
-for_me(any, replace_request, _State) -> true;
-for_me(To, _Msg, #state{core = Core}) -> To =:= peace_core:id(Core).
+is_for_this_member(any, replace_request, _State) ->
+    true;
+is_for_this_member(Dest, _Msg, #state{core = Core}) ->
+    Dest =:= peace_core:id(Core).
 
-%% Handles one event, and then every event that is already in the mailbox,
-%% up to `?MAX_GROUP' events. The effects of all of these events are
-%% performed together, with one storage write. See `perform/2'.
-%%
-%% `peace_core' handles a later event of the group before the effects of an
-%% earlier event are performed. This is safe because `peace_core' is a pure
-%% function.
-event(Event, State) ->
-    handle_stored(flush(drain(?MAX_GROUP - 1, step(Event, shed(State), [])))).
+%% Handles a message of a snapshot transfer. See `peace_transfer'.
+handle_transfer_msg(Peer, {offer, Id}, State = #state{core = Core, clock_rate = ClockRate}) ->
+    Now = now_ms(ClockRate),
+    Commit = peace_core:commit_index(Core),
+    {Transfer, Sends} = peace_transfer:offered(Peer, Id, Commit, Now, State#state.transfer),
+    send_transfer_msgs(Sends, State#state{transfer = Transfer});
+handle_transfer_msg(Peer, Chunk = {chunk, _Id, _Offset, _Bytes}, State) ->
+    Now = now_ms(State#state.clock_rate),
+    {Transfer, Sends, Install} = peace_transfer:chunk(Peer, Chunk, Now, State#state.transfer),
+    install_received(Install, Peer, send_transfer_msgs(Sends, State#state{transfer = Transfer}));
+handle_transfer_msg(Peer, {request, Id, Offset}, State) ->
+    {Transfer, Sends} = peace_transfer:request(Peer, Id, Offset, State#state.transfer),
+    _ = ?COUNT(chunks_requested),
+    send_transfer_msgs(Sends, State#state{transfer = Transfer}).
+
+%% Gives a snapshot to `peace_core' after the last chunk of the snapshot
+%% arrived.
+install_received(none, _Peer, State) ->
+    State;
+install_received(Install = {install, _Index, _Snapshot}, Peer, State) ->
+    _ = ?COUNT(snapshots_received),
+    handle_event({msg, Peer, Install}, State).
+
+%% A monitored process stopped. If the process encoded a snapshot and the
+%% encoding succeeded, the result arrived before the `DOWN' message.
+handle_down(Monitor, State = #state{encoder = Encoder, transfer = Transfer})
+        when Monitor =:= Encoder ->
+    State#state{encoder = undefined, transfer = peace_transfer:encode_failed(Transfer)};
+handle_down(Monitor, State = #state{connecting = Connecting}) ->
+    Others = maps:filter(fun(_Node, NodeMonitor) -> NodeMonitor =/= Monitor end, Connecting),
+    State#state{connecting = Others}.
+
+%% Records the range of message versions of the server that sent an
+%% envelope.
+learn_versions(Peer, Range = {Min, Max}, State = #state{peer_versions = PeerVersions})
+        when is_integer(Min), is_integer(Max), 0 < Min, Min =< Max ->
+    Address = peace_core:address(Peer),
+    case PeerVersions of
+        #{Address := Known} when Known =:= Range ->
+            State;
+        #{} ->
+            State#state{peer_versions = PeerVersions#{Address => Range}}
+    end;
+learn_versions(_Peer, _Range, State) ->
+    State.
 
 %% == The mailbox limit ==
 %%
@@ -579,7 +667,7 @@ event(Event, State) ->
 %%
 %% When the mailbox and the backlog together hold more than `max_mailbox'
 %% messages, this module takes every client request out of the mailbox,
-%% oldest first (`pull/1'):
+%% oldest first (`pull_requests/1'):
 %%
 %% <ul>
 %% <li>While the backlog holds fewer than `max_mailbox' requests, the
@@ -615,100 +703,108 @@ event(Event, State) ->
 %% the mailbox is read once for each group of events.
 
 %% Handles a client request.
-request(Event, State = #state{backlog_len = 0}) ->
-    case over(State) of
-        false -> handle_stored(flush(drain(?MAX_GROUP - 1, step(Event, State, []))));
+handle_request(Request, State = #state{backlog_len = 0}) ->
+    case is_over_mailbox_limit(State) of
+        false ->
+            handle_group(Request, State);
         true ->
             _ = ?COUNT(shed_passes),
-            note(pull(keep(Event, State)))
+            send_backlog_note(pull_requests(keep_or_refuse(Request, State)))
     end;
-request(Event, State) ->
-    note(shed(keep(Event, State))).
+handle_request(Request, State) ->
+    send_backlog_note(limit_mailbox(keep_or_refuse(Request, State))).
 
-shed(State) ->
-    case over(State) of
+limit_mailbox(State) ->
+    case is_over_mailbox_limit(State) of
         true ->
             _ = ?COUNT(shed_passes),
-            note(pull(State));
+            send_backlog_note(pull_requests(State));
         false ->
             State
     end.
 
-over(#state{max_mailbox = infinity}) ->
+is_over_mailbox_limit(#state{max_mailbox = infinity}) ->
     false;
-over(#state{max_mailbox = Max, backlog_len = Len}) ->
+is_over_mailbox_limit(#state{max_mailbox = Max, backlog_len = Length}) ->
     {message_queue_len, Queued} = erlang:process_info(self(), message_queue_len),
-    Queued + Len > Max.
+    Queued + Length > Max.
 
 %% Takes every client request out of the mailbox. The patterns for calls and
 %% casts are the message formats of `gen_server'.
-pull(State) ->
+pull_requests(State) ->
     receive
         {'$gen_call', From, {value, Value}} ->
-            pull(keep({value, From, Value}, State));
+            pull_requests(keep_or_refuse({value, From, Value}, State));
         {'$gen_call', From, {value, Value, Session}} ->
-            pull(keep({value, From, Value, Session}, State));
-        {'$gen_call', From, {consistent_query, Fun}} ->
-            pull(keep({query, From, Fun}, State));
+            pull_requests(keep_or_refuse({value, From, Value, Session}, State));
+        {'$gen_call', From, {consistent_query, Query}} ->
+            pull_requests(keep_or_refuse({query, From, Query}, State));
         {'$gen_cast', {value, Value}} ->
-            pull(keep({value, undefined, Value}, State));
+            pull_requests(keep_or_refuse({value, undefined, Value}, State));
         {'$gen_cast', {value, From = {peace_session, _Pid, _Label}, Value, Session}} ->
-            pull(keep({value, From, Value, Session}, State))
+            pull_requests(keep_or_refuse({value, From, Value, Session}, State))
     after 0 ->
         State
     end.
 
 %% Adds a client request to the backlog, or refuses the request.
-keep(Event, State = #state{max_mailbox = Max, backlog = Backlog, backlog_len = Len}) when Len < Max ->
-    State#state{backlog = queue:in(Event, Backlog), backlog_len = Len + 1};
-keep(Event, State = #state{core = Core}) ->
+keep_or_refuse(Request, State = #state{max_mailbox = Max, backlog_len = Length})
+        when Length < Max ->
+    State#state{backlog = queue:in(Request, State#state.backlog), backlog_len = Length + 1};
+keep_or_refuse(Request, State = #state{core = Core}) ->
     _ = ?COUNT(shed_requests),
-    Reply =
-        case peace_core:role(Core) of
-            leader -> {error, overloaded};
-            _ -> {error, {not_leader, peace_core:address(peace_core:leader(Core))}}
-        end,
-    effect({reply, element(2, Event), Reply}, State).
+    ok = reply_to_client(request_client(Request), refusal_reply(Core)),
+    State.
+
+request_client({value, From, _Value}) ->
+    From;
+request_client({value, From, _Value, _Session}) ->
+    From;
+request_client({query, From, _Query}) ->
+    From.
+
+refusal_reply(Core) ->
+    case peace_core:role(Core) of
+        leader ->
+            {error, overloaded};
+        _ ->
+            {error, {not_leader, peace_core:address(peace_core:leader(Core))}}
+    end.
 
 %% Makes sure that a `peace_backlog' message is in the mailbox while the
 %% backlog holds a request.
-note(State = #state{backlog_len = Len, backlog_note = false}) when Len > 0 ->
+send_backlog_note(State = #state{backlog_len = Length, backlog_note = false})
+        when Length > 0 ->
     self() ! peace_backlog,
     State#state{backlog_note = true};
-note(State) ->
+send_backlog_note(State) ->
     State.
+
+%% Handles one event, and then every event that is already in the mailbox,
+%% up to `?MAX_GROUP' events. The effects of all of these events are
+%% performed together, with one storage write. See `perform/2'.
+%%
+%% `peace_core' handles a later event of the group before the effects of an
+%% earlier event are performed. This is safe because `peace_core' is a pure
+%% function.
+handle_event(Event, State) ->
+    handle_group(Event, limit_mailbox(State)).
+
+handle_group(Event, State) ->
+    Stepped = step(Event, State),
+    Drained = drain(?MAX_GROUP - 1, Stepped),
+    handle_stored_events(perform_steps(Drained)).
 
 %% Each write that returned produced `stored' events. `peace_core' handles
 %% them before any message that arrives later.
-handle_stored(State = #state{stored = []}) ->
+handle_stored_events(State = #state{stored_events = []}) ->
     State;
-handle_stored(State = #state{stored = [Event | Stored]}) ->
-    event(Event, State#state{stored = Stored}).
+handle_stored_events(State = #state{stored_events = [Event | Rest]}) ->
+    handle_event(Event, State#state{stored_events = Rest}).
 
-%% Performs the effects of the steps of a group. `Steps' is in reverse
-%% order.
+%% Handles one event and adds the step to the group. If the gate opened or
+%% closed since the last event, `peace_core' first handles a `gate' event.
 %%
-%% A server with a tracer reports the steps before it performs their
-%% effects. Such a server waits for the write of the group before any other
-%% effect. See `perform/2'. If the server is killed during the wait, the
-%% trace holds steps whose write may not have happened and whose other
-%% effects were not performed. `peace_dst_trace' removes those steps. The
-%% server reports `{performed, Id}' after the effects of a group, so that
-%% only the steps of an unfinished group can be removed.
-flush({State0, Steps}) ->
-    Ordered = lists:reverse(Steps),
-    lists:foreach(fun(Step) -> ok = trace(State0, Step) end, Ordered),
-    State = perform(lists:append([Effects || {_Id, _Event, _Core0, _Core, Effects} <- Ordered]), State0),
-    ok = trace(State, {performed, peace_core:id(State#state.core)}),
-    State.
-
-%% Handles one event and adds the step to the group.
-%%
-%% A step that writes a snapshot starts a new group. The steps before it
-%% are performed first. `peace_core' guarantees that every index under a
-%% snapshot was written as decided by an earlier event. The separate group
-%% keeps that guarantee for writes: no index is written as decided and
-%% removed by a snapshot in the same write.
 %% == The gate ==
 %%
 %% A server that is started with `gate => {Module, Function, Args}' calls
@@ -726,117 +822,179 @@ flush({State0, Steps}) ->
 %%
 %% The function runs in the server process and must not block. An exception
 %% of the function closes the gate.
-step(Event, State0 = #state{gate = Gate, gate_open = Was}, Steps0) when Gate =/= undefined ->
-    case gate_open(State0) of
-        Was ->
-            step1(Event, State0, Steps0);
-        Open ->
-            {State1, Steps1} = step1({gate, Open}, State0#state{gate_open = Open}, Steps0),
-            step1(Event, State1, Steps1)
-    end;
-step(Event, State, Steps) ->
-    step1(Event, State, Steps).
+step(Event, State = #state{gate = undefined}) ->
+    step_core(Event, State);
+step(Event, State = #state{gate_open = WasOpen}) ->
+    IsOpen = gate_open(State),
+    case IsOpen =:= WasOpen of
+        true ->
+            step_core(Event, State);
+        false ->
+            step_core(Event, step_core({gate, IsOpen}, State#state{gate_open = IsOpen}))
+    end.
 
 gate_open(#state{gate = undefined}) ->
     true;
 gate_open(#state{gate = {Module, Function, Args}}) ->
     try apply(Module, Function, Args) of
-        true -> true;
-        _ -> false
+        true ->
+            true;
+        _ ->
+            false
     catch
-        _:_ -> false
+        _:_ ->
+            false
     end.
 
-%% Whether a message states a promise, an acceptance or a proposal, or asks
-%% for one.
-gated(Msg) when is_tuple(Msg) ->
-    lists:member(element(1, Msg), [prepare, promise, propose, accept, prevote, prevote_ok]);
-gated(_Msg) ->
-    false.
+step_core(Event, State = #state{core = Core, clock_rate = ClockRate}) ->
+    {NextCore, Effects} = peace_core:handle(Event, now_ms(ClockRate), Core),
+    _ = ?LOG_EVENT(Event, NextCore),
+    Step = {peace_core:id(NextCore), Event, Core, NextCore, Effects},
+    Performed = perform_steps_before_snapshot(Effects, State),
+    Performed#state{core = NextCore, steps = [Step | Performed#state.steps]}.
 
-step1(Event, State0 = #state{core = Core0}, Steps0) ->
-    {Core, Effects} = peace_core:handle(Event, now_ms(State0#state.clock), Core0),
-    _ = ?TRACE(Event, Core),
-    {State, Steps} =
-        case Steps0 =/= [] andalso lists:any(fun is_snapshot/1, Effects) of
-            true -> {flush({State0, Steps0}), []};
-            false -> {State0, Steps0}
-        end,
-    {State#state{core = Core}, [{peace_core:id(Core), Event, Core0, Core, Effects} | Steps]}.
+-ifdef(DST).
+%% Returns the part of an event that the log of a simulated run holds.
+log_event({msg, Peer, Msg}) when is_atom(Msg) ->
+    {msg, Peer, Msg};
+log_event({msg, Peer, Msg}) ->
+    {msg, Peer, element(1, Msg)};
+log_event({value, _From, _Value}) ->
+    value;
+log_event({value, _From, _Value, _Session}) ->
+    value;
+log_event({query, _From, _Query}) ->
+    query;
+log_event({reconfigure, _From, _NewConfig}) ->
+    reconfigure;
+log_event({form, _From, _NewConfig}) ->
+    form;
+log_event({form, _From, _NewConfig, _MachineState}) ->
+    form;
+log_event({activate, _From}) ->
+    activate;
+log_event({gate, Open}) ->
+    {gate, Open};
+log_event({replace, _From, _NewMembers}) ->
+    replace;
+log_event(Event) ->
+    Event.
+-endif.
 
-is_snapshot({persist, #{snapshot := _}}) -> true;
-is_snapshot(_Effect) -> false.
+%% A step that writes a snapshot starts a new group. The steps before it
+%% are performed first. `peace_core' guarantees that every index under a
+%% snapshot was written as decided by an earlier event. The separate group
+%% keeps that guarantee for writes: no index is written as decided and
+%% removed by a snapshot in the same write.
+perform_steps_before_snapshot(_Effects, State = #state{steps = []}) ->
+    State;
+perform_steps_before_snapshot(Effects, State) ->
+    case has_snapshot(Effects) of
+        true ->
+            perform_steps(State);
+        false ->
+            State
+    end.
+
+has_snapshot([]) ->
+    false;
+has_snapshot([{persist, #{snapshot := _Snapshot}} | _Rest]) ->
+    true;
+has_snapshot([_Effect | Rest]) ->
+    has_snapshot(Rest).
 
 %% Takes from the mailbox the messages that become `peace_core' events
-%% without any other work in this module. Every other message stays in the
-%% mailbox, and `gen_server' delivers it after the group. The patterns for
-%% calls and casts are the message formats of `gen_server'.
-drain(0, Acc) ->
-    Acc;
-drain(N, {State = #state{backlog_len = 0}, Steps}) ->
-    Me = peace_core:id(State#state.core),
-    {Min, Max} = State#state.versions,
+%% without any other work in this module, and handles at most `Remaining'
+%% of them. Every other message stays in the mailbox, and `gen_server'
+%% delivers it after the group. The patterns for calls and casts are the
+%% message formats of `gen_server'.
+drain(0, State) ->
+    State;
+drain(Remaining, State = #state{core = Core, versions = {Min, Max}, writer = Writer}) ->
+    Member = peace_core:id(Core),
     receive
-        {peace_msg, Version, Range, Peer, Me, Body} when is_integer(Version), Version >= Min, Version =< Max ->
-            drain(N - 1, drained(Version, Range, Peer, Body, State, Steps));
+        {peace_msg, Version, Range, Peer, Dest, Body}
+                when Dest =:= Member, is_integer(Version), Version >= Min, Version =< Max ->
+            drain(Remaining - 1, step_drained_msg(Version, Range, Peer, Body, State));
+        {written, Pid, Seq} when Pid =:= Writer ->
+            drain(Remaining, writes_returned(Seq, State));
         {'$gen_call', From, {value, Value}} ->
-            drain(N - 1, step({value, From, Value}, State, Steps));
+            drain_request({value, From, Value}, Remaining, State);
         {'$gen_call', From, {value, Value, Session}} ->
-            drain(N - 1, step({value, From, Value, Session}, State, Steps));
-        {'$gen_call', From, {consistent_query, Fun}} ->
-            drain(N - 1, step({query, From, Fun}, State, Steps));
+            drain_request({value, From, Value, Session}, Remaining, State);
+        {'$gen_call', From, {consistent_query, Query}} ->
+            drain_request({query, From, Query}, Remaining, State);
         {'$gen_cast', {value, Value}} ->
-            drain(N - 1, step({value, undefined, Value}, State, Steps));
+            drain_request({value, undefined, Value}, Remaining, State);
         {'$gen_cast', {value, From = {peace_session, _Pid, _Label}, Value, Session}} ->
-            drain(N - 1, step({value, From, Value, Session}, State, Steps));
-        {written, Writer, Seq} when Writer =:= State#state.writer ->
-            drain(N, {written(Seq, State), Steps})
+            drain_request({value, From, Value, Session}, Remaining, State)
     after 0 ->
-        {State, Steps}
-    end;
-drain(N, {State = #state{backlog = Backlog0, backlog_len = Len}, Steps}) ->
-    %% The backlog holds requests that are older than every client request
-    %% in the mailbox. The messages of peers and of the storage process are
-    %% handled first. A client request in the mailbox is added to the
-    %% backlog or refused, and does not count as an event of the group. See
-    %% "The mailbox limit".
-    Me = peace_core:id(State#state.core),
-    {Min, Max} = State#state.versions,
-    receive
-        {peace_msg, Version, Range, Peer, Me, Body} when is_integer(Version), Version >= Min, Version =< Max ->
-            drain(N - 1, drained(Version, Range, Peer, Body, State, Steps));
-        {written, Writer, Seq} when Writer =:= State#state.writer ->
-            drain(N, {written(Seq, State), Steps});
-        {'$gen_call', From, {value, Value}} ->
-            drain(N, {keep({value, From, Value}, State), Steps});
-        {'$gen_call', From, {value, Value, Session}} ->
-            drain(N, {keep({value, From, Value, Session}, State), Steps});
-        {'$gen_call', From, {consistent_query, Fun}} ->
-            drain(N, {keep({query, From, Fun}, State), Steps});
-        {'$gen_cast', {value, Value}} ->
-            drain(N, {keep({value, undefined, Value}, State), Steps});
-        {'$gen_cast', {value, From = {peace_session, _Pid, _Label}, Value, Session}} ->
-            drain(N, {keep({value, From, Value, Session}, State), Steps})
-    after 0 ->
-        {{value, Event}, Backlog} = queue:out(Backlog0),
-        drain(N - 1, step(Event, State#state{backlog = Backlog, backlog_len = Len - 1}, Steps))
+        drain_backlog(Remaining, State)
     end.
 
-%% A test build may supply a function that is called with each step, after
-%% the step has been performed. A test uses the function to check a run
-%% against the model. See `dst/peace_dst_trace'.
--ifdef(TEST).
-tracer(Config) -> maps:get(test_tracer, Config, undefined).
+%% Handles a client request that `drain/2' took from the mailbox.
+%%
+%% While the backlog holds a request, that request is older than every
+%% client request in the mailbox. A client request from the mailbox is then
+%% added to the backlog or refused, and does not count as an event of the
+%% group. See "The mailbox limit".
+drain_request(Request, Remaining, State = #state{backlog_len = 0}) ->
+    drain(Remaining - 1, step(Request, State));
+drain_request(Request, Remaining, State) ->
+    drain(Remaining, keep_or_refuse(Request, State)).
 
-trace(#state{tracer = undefined}, _Step) ->
+%% The mailbox holds no message for `drain/2'. The messages of peers and of
+%% the storage process are therefore handled before the requests of the
+%% backlog. This function handles the oldest request of the backlog.
+drain_backlog(_Remaining, State = #state{backlog_len = 0}) ->
+    State;
+drain_backlog(Remaining, State = #state{backlog = Backlog, backlog_len = Length}) ->
+    {{value, Request}, Rest} = queue:out(Backlog),
+    Popped = State#state{backlog = Rest, backlog_len = Length - 1},
+    drain(Remaining - 1, step(Request, Popped)).
+
+%% Handles a message of the protocol that `drain/2' took from the mailbox.
+step_drained_msg(Version, Range, Peer, Body, State) ->
+    Learned = learn_versions(Peer, Range, State),
+    case peace_wire:decode(Version, Body) of
+        {ok, Msg} ->
+            step({msg, Peer, Msg}, Learned);
+        error ->
+            Learned
+    end.
+
+%% Performs the effects of the steps of a group.
+%%
+%% A server with a tracer reports the steps before it performs their
+%% effects. Such a server waits for the write of the group before any other
+%% effect. See `perform/2'. If the server is killed during the wait, the
+%% trace holds steps whose write may not have happened and whose other
+%% effects were not performed. `peace_dst_trace' removes those steps. The
+%% server reports `{performed, Id}' after the effects of a group, so that
+%% only the steps of an unfinished group can be removed.
+perform_steps(State = #state{steps = Steps}) ->
+    lists:foreach(fun(Step) -> ok = report_step(State, Step) end, lists:reverse(Steps)),
+    Performed = perform(effects_of_steps(Steps, []), State#state{steps = []}),
+    ok = report_step(Performed, {performed, peace_core:id(Performed#state.core)}),
+    Performed.
+
+%% Returns the effects of the steps, oldest first. `Steps' holds the newest
+%% step first.
+effects_of_steps([], Effects) ->
+    Effects;
+effects_of_steps([{_Id, _Event, _CoreBefore, _CoreAfter, StepEffects} | Older], Effects) ->
+    effects_of_steps(Older, StepEffects ++ Effects).
+
+%% Calls the tracer with a step. See `tracer/1'.
+-ifdef(TEST).
+report_step(#state{tracer = undefined}, _Step) ->
     ok;
-trace(#state{tracer = Tracer}, Step) ->
+report_step(#state{tracer = Tracer}, Step) ->
     _ = Tracer(Step),
     ok.
 -else.
-tracer(_Config) -> undefined.
-
-trace(_State, _Step) -> ok.
+report_step(_State, _Step) ->
+    ok.
 -endif.
 
 %% Performs the effects of a group.
@@ -907,21 +1065,44 @@ trace(_State, _Step) -> ok.
 %% killed, and none of their effects was performed. Trace validation
 %% therefore does not cover writes that are in progress. The simulation
 %% and the Jepsen test cover them.
-perform(Effects, State0) ->
-    {Batches, Rest0} = lists:partition(fun(E) -> element(1, E) =:= persist end, Effects),
-    Rest = coalesce(Rest0),
-    {Batch, Entries} = merge_batches([Batch0 || {persist, Batch0} <- Batches]),
-    case {Batch, Entries andalso State0#state.tracer =:= undefined} of
-        {Batch, true} ->
-            {Accepts, Others} = lists:partition(fun is_accept/1, Rest),
-            State1 = lists:foldl(fun effect/2, submit(Batch, State0), Others),
-            hold(Accepts, State1);
-        {Batch, false} ->
-            lists:foldl(fun effect/2, await(submit(Batch, State0)), Rest)
+perform(Effects, State) ->
+    {Batches, Others} = split_persists(Effects, [], []),
+    Coalesced = coalesce(Others),
+    {Write, WithoutPromise} = merge_batches(Batches),
+    case WithoutPromise andalso State#state.tracer =:= undefined of
+        true ->
+            perform_without_wait(Write, Coalesced, State);
+        false ->
+            perform_after_write(Write, Coalesced, State)
     end.
 
-is_accept({send, _Peer, {accept, _Epoch, _Indexes, _Stamp}}) -> true;
-is_accept(_Effect) -> false.
+%% Returns the batches of the persist effects and the other effects, both in
+%% order.
+split_persists([], Batches, Others) ->
+    {lists:reverse(Batches), lists:reverse(Others)};
+split_persists([{persist, Batch} | Rest], Batches, Others) ->
+    split_persists(Rest, [Batch | Batches], Others);
+split_persists([Effect | Rest], Batches, Others) ->
+    split_persists(Rest, Batches, [Effect | Others]).
+
+%% See "A write without a promise".
+perform_without_wait(Write, Effects, State) ->
+    {Accepts, Others} = split_accepts(Effects, [], []),
+    Sent = send_write(Write, State),
+    hold_accepts(Accepts, perform_effects(Others, Sent)).
+
+%% Returns the `accept' messages and the other effects, both in order.
+split_accepts([], Accepts, Others) ->
+    {lists:reverse(Accepts), lists:reverse(Others)};
+split_accepts([Accept = {send, _Peer, {accept, _Epoch, _Indexes, _Stamp}} | Rest], Accepts,
+              Others) ->
+    split_accepts(Rest, [Accept | Accepts], Others);
+split_accepts([Effect | Rest], Accepts, Others) ->
+    split_accepts(Rest, Accepts, [Effect | Others]).
+
+%% See "A write with a promise" and "A server with a tracer".
+perform_after_write(Write, Effects, State) ->
+    perform_effects(Effects, await_writes(send_write(Write, State))).
 
 %% Sends a write to the storage process.
 %%
@@ -939,51 +1120,84 @@ is_accept(_Effect) -> false.
 %%   below it. This server did not accept a value at those indexes. After a
 %%   restart, this server asks for those indexes again.</li>
 %% </ul>
-submit(Batch = #{snapshot := Snapshot}, State = #state{writer = Writer, snapshots = Snapshots}) ->
-    Only = #{snapshot => Snapshot},
-    ok = peace_writer:snapshot(Writer, Only),
-    submit(maps:remove(snapshot, Batch), State#state{snapshots = Snapshots ++ [Only]});
-submit(Batch, State) when map_size(Batch) =:= 0 ->
+send_write(Write = #{snapshot := Snapshot}, State = #state{writer = Writer}) ->
+    SnapshotOnly = #{snapshot => Snapshot},
+    ok = peace_writer:snapshot(Writer, SnapshotOnly),
+    Snapshots = State#state.snapshots ++ [SnapshotOnly],
+    send_write(maps:remove(snapshot, Write), State#state{snapshots = Snapshots});
+send_write(Write, State) when map_size(Write) =:= 0 ->
     State;
-submit(Batch, State = #state{writer = Writer, seq = Seq0, inflight = Inflight}) ->
-    Seq = Seq0 + 1,
-    ok = peace_writer:write(Writer, Seq, Batch),
-    State#state{seq = Seq, inflight = Inflight ++ [{Seq, Batch}]}.
+send_write(Write, State = #state{writer = Writer, sent_seq = LastSeq, inflight = Inflight}) ->
+    Seq = LastSeq + 1,
+    ok = peace_writer:write(Writer, Seq, Write),
+    State#state{sent_seq = Seq, inflight = Inflight ++ [{Seq, Write}]}.
 
 %% Performs `accept' messages now if no write is in progress. Otherwise the
 %% messages wait for the last write that was sent.
-hold([], State) ->
+hold_accepts([], State) ->
     State;
-hold(Accepts, State = #state{seq = Seq, done = Seq}) ->
-    lists:foldl(fun effect/2, State, Accepts);
-hold(Accepts, State = #state{seq = Seq, held = Held}) ->
-    State#state{held = Held ++ [{Seq, Accepts}]}.
+hold_accepts(Accepts, State = #state{sent_seq = Sent, returned_seq = Returned})
+        when Sent =:= Returned ->
+    perform_effects(Accepts, State);
+hold_accepts(Accepts, State = #state{sent_seq = Sent, held_accepts = Held}) ->
+    State#state{held_accepts = Held ++ [{Sent, Accepts}]}.
 
 %% Waits until every write that was sent has returned. A server with a
 %% tracer also waits until every snapshot is stored. If the storage process
 %% fails, it exits, and the link stops this process.
-await(State = #state{seq = Seq, done = Seq, snapshots = Snapshots, tracer = Tracer}) when
-    Snapshots =:= []; Tracer =:= undefined
-->
-    State;
-await(State = #state{writer = Writer}) ->
-    _ = ?PUBLISH(State),
-    receive
-        {written, Writer, Seq} ->
-            await(written(Seq, State));
-        {snapshot_written, Writer} ->
-            await(State#state{snapshots = tl(State#state.snapshots)})
+await_writes(State = #state{writer = Writer}) ->
+    case is_write_awaited(State) of
+        false ->
+            State;
+        true ->
+            _ = ?PUBLISH(State),
+            receive
+                {written, Pid, Seq} when Pid =:= Writer ->
+                    await_writes(writes_returned(Seq, State));
+                {snapshot_written, Pid} when Pid =:= Writer ->
+                    await_writes(drop_stored_snapshot(State))
+            end
     end.
+
+is_write_awaited(#state{sent_seq = Sent, returned_seq = Returned}) when Sent =/= Returned ->
+    true;
+is_write_awaited(#state{snapshots = []}) ->
+    false;
+is_write_awaited(#state{tracer = Tracer}) ->
+    Tracer =/= undefined.
 
 %% The storage process reports that every write up to `Seq' has returned.
 %% This function performs the `accept' messages that waited for those
 %% writes, and records the `stored' events of those writes.
-written(Seq, State = #state{core = Core, inflight = Inflight0, held = Held0, stored = Stored}) ->
-    {Returned, Inflight} = lists:splitwith(fun({S, _Batch}) -> S =< Seq end, Inflight0),
-    {Ready, Held} = lists:splitwith(fun({S, _Accepts}) -> S =< Seq end, Held0),
-    Events = [E || {_S, Batch} <- Returned, E <- peace_core:stored_events(peace_core:id(Core), Batch)],
-    State1 = State#state{done = Seq, inflight = Inflight, held = Held, stored = Stored ++ Events},
-    lists:foldl(fun effect/2, State1, lists:append([Accepts || {_S, Accepts} <- Ready])).
+writes_returned(Seq, State = #state{core = Core, inflight = Inflight, held_accepts = Held}) ->
+    {Returned, StillInflight} =
+        lists:splitwith(fun({WriteSeq, _Batch}) -> WriteSeq =< Seq end, Inflight),
+    {Ready, StillHeld} =
+        lists:splitwith(fun({WriteSeq, _Accepts}) -> WriteSeq =< Seq end, Held),
+    StoredEvents = add_stored_events(Returned, peace_core:id(Core), State#state.stored_events),
+    Recorded = State#state{
+        returned_seq = Seq,
+        inflight = StillInflight,
+        held_accepts = StillHeld,
+        stored_events = StoredEvents
+    },
+    perform_held_accepts(Ready, Recorded).
+
+add_stored_events([], _Member, StoredEvents) ->
+    StoredEvents;
+add_stored_events([{_Seq, Batch} | Rest], Member, StoredEvents) ->
+    add_stored_events(Rest, Member, StoredEvents ++ peace_core:stored_events(Member, Batch)).
+
+perform_held_accepts([], State) ->
+    State;
+perform_held_accepts([{_Seq, Accepts} | Rest], State) ->
+    perform_held_accepts(Rest, perform_effects(Accepts, State)).
+
+%% The storage process reports that the oldest snapshot is stored. The
+%% storage process stores the snapshots in the order in which they were
+%% sent.
+drop_stored_snapshot(State = #state{snapshots = [_Stored | Later]}) ->
+    State#state{snapshots = Later}.
 
 %% Reduces the effects of a group to fewer effects with the same result.
 %%
@@ -1004,45 +1218,73 @@ written(Seq, State = #state{core = Core, inflight = Inflight0, held = Held0, sto
 coalesce(Effects) ->
     coalesce(Effects, #{}, #{}, []).
 
-%% `Open' maps a peer to the message that is being built for that peer.
-coalesce([{send, Peer, Msg} | Rest], Open, Timers, Out) ->
-    case {Msg, Open} of
-        {{propose, Epoch, Entries, Commit, Stamp}, #{Peer := {propose, Epoch, Entries0, Commit0, _Stamp0}}} ->
-            Merged = {propose, Epoch, [Entries | Entries0], max(Commit, Commit0), Stamp},
-            coalesce(Rest, Open#{Peer := Merged}, Timers, Out);
-        {{accept, Epoch, Indexes, Stamp}, #{Peer := {accept, Epoch, Indexes0, Stamp0}}} ->
-            Merged = {accept, Epoch, [Indexes | Indexes0], max(Stamp, Stamp0)},
-            coalesce(Rest, Open#{Peer := Merged}, Timers, Out);
-        _ ->
-            Out1 = close(Peer, Open, Out),
-            case Msg of
-                {propose, Epoch, Entries, Commit, Stamp} ->
-                    coalesce(Rest, Open#{Peer => {propose, Epoch, [Entries], Commit, Stamp}}, Timers, Out1);
-                {accept, Epoch, Indexes, Stamp} ->
-                    coalesce(Rest, Open#{Peer => {accept, Epoch, [Indexes], Stamp}}, Timers, Out1);
-                _ ->
-                    coalesce(Rest, maps:remove(Peer, Open), Timers, [{send, Peer, Msg} | Out1])
-            end
+%% `Building' maps a peer to the message that is being built for that peer.
+%% `Timers' maps a timer to the last effect on that timer. `Coalesced' holds
+%% the other effects of the result, in reverse order.
+coalesce([], Building, Timers, Coalesced) ->
+    Closed = close_built_msgs(lists:sort(maps:to_list(Building)), Coalesced),
+    TimerEffects = [{timer, Timer, Action} || {Timer, Action} <- lists:sort(maps:to_list(Timers))],
+    lists:reverse(Closed) ++ TimerEffects;
+coalesce([{send, Peer, Msg} | Rest], Building, Timers, Coalesced) ->
+    Built = maps:get(Peer, Building, none),
+    case relation_to_built_msg(Msg, Built) of
+        continues ->
+            coalesce(Rest, Building#{Peer => extend_built_msg(Msg, Built)}, Timers, Coalesced);
+        starts ->
+            Closed = close_built_msg(Peer, Built, Coalesced),
+            coalesce(Rest, Building#{Peer => start_built_msg(Msg)}, Timers, Closed);
+        neither ->
+            Closed = close_built_msg(Peer, Built, Coalesced),
+            coalesce(Rest, maps:remove(Peer, Building), Timers, [{send, Peer, Msg} | Closed])
     end;
-coalesce([{timer, Timer, Op} | Rest], Open, Timers, Out) ->
-    coalesce(Rest, Open, Timers#{Timer => Op}, Out);
-coalesce([Effect | Rest], Open, Timers, Out) ->
-    coalesce(Rest, Open, Timers, [Effect | Out]);
-coalesce([], Open, Timers, Out0) ->
-    Out = lists:foldl(fun(Peer, Out1) -> close(Peer, Open, Out1) end, Out0, lists:sort(maps:keys(Open))),
-    lists:reverse(Out) ++ [{timer, Timer, Op} || {Timer, Op} <- lists:sort(maps:to_list(Timers))].
+coalesce([{timer, Timer, Action} | Rest], Building, Timers, Coalesced) ->
+    coalesce(Rest, Building, Timers#{Timer => Action}, Coalesced);
+coalesce([Effect | Rest], Building, Timers, Coalesced) ->
+    coalesce(Rest, Building, Timers, [Effect | Coalesced]).
 
-%% Adds the message that is being built for `Peer', if any, to `Out'. The
-%% parts of the message were collected in reverse order.
-close(Peer, Open, Out) ->
-    case Open of
-        #{Peer := {propose, Epoch, Parts, Commit, Stamp}} ->
-            [{send, Peer, {propose, Epoch, lists:append(lists:reverse(Parts)), Commit, Stamp}} | Out];
-        #{Peer := {accept, Epoch, Parts, Stamp}} ->
-            [{send, Peer, {accept, Epoch, lists:append(lists:reverse(Parts)), Stamp}} | Out];
-        _ ->
-            Out
-    end.
+%% Whether a message continues the message that is being built for the same
+%% peer, starts a message that later messages can continue, or does neither.
+%% `Built' is `none' if no message is being built for the peer.
+relation_to_built_msg({propose, Epoch, _, _, _}, {propose, BuiltEpoch, _, _, _})
+        when Epoch =:= BuiltEpoch ->
+    continues;
+relation_to_built_msg({accept, Epoch, _, _}, {accept, BuiltEpoch, _, _})
+        when Epoch =:= BuiltEpoch ->
+    continues;
+relation_to_built_msg({propose, _Epoch, _Entries, _Commit, _Stamp}, _Built) ->
+    starts;
+relation_to_built_msg({accept, _Epoch, _Indexes, _Stamp}, _Built) ->
+    starts;
+relation_to_built_msg(_Msg, _Built) ->
+    neither.
+
+%% A message that is being built has the form of the message. In place of
+%% the entries or the indexes, it holds the entries or the indexes of each
+%% message that was added, newest first.
+start_built_msg({propose, Epoch, Entries, Commit, Stamp}) ->
+    {propose, Epoch, [Entries], Commit, Stamp};
+start_built_msg({accept, Epoch, Indexes, Stamp}) ->
+    {accept, Epoch, [Indexes], Stamp}.
+
+extend_built_msg({propose, Epoch, Entries, Commit, Stamp}, {propose, _, Parts, BuiltCommit, _}) ->
+    {propose, Epoch, [Entries | Parts], max(Commit, BuiltCommit), Stamp};
+extend_built_msg({accept, Epoch, Indexes, Stamp}, {accept, _, Parts, BuiltStamp}) ->
+    {accept, Epoch, [Indexes | Parts], max(Stamp, BuiltStamp)}.
+
+%% Adds the message that is being built for `Peer', if any, to `Coalesced'.
+close_built_msg(_Peer, none, Coalesced) ->
+    Coalesced;
+close_built_msg(Peer, {propose, Epoch, Parts, Commit, Stamp}, Coalesced) ->
+    Entries = lists:append(lists:reverse(Parts)),
+    [{send, Peer, {propose, Epoch, Entries, Commit, Stamp}} | Coalesced];
+close_built_msg(Peer, {accept, Epoch, Parts, Stamp}, Coalesced) ->
+    Indexes = lists:append(lists:reverse(Parts)),
+    [{send, Peer, {accept, Epoch, Indexes, Stamp}} | Coalesced].
+
+close_built_msgs([], Coalesced) ->
+    Coalesced;
+close_built_msgs([{Peer, Built} | Rest], Coalesced) ->
+    close_built_msgs(Rest, close_built_msg(Peer, Built, Coalesced)).
 
 %% Merges the batches of a group into one write.
 %%   - A later batch overrides an earlier batch. For entries, the later
@@ -1051,7 +1293,7 @@ close(Peer, Open, Out) ->
 %%     covers.
 %%
 %% The second element of the result is false if the write contains
-%% `promised'. See `perform/2'.
+%% `promised' or `meta'. See `perform/2'.
 %%
 %% A write that contains only `learned' entries has `sync => false'. A
 %% `learned' entry records that an index is decided. The decision itself is
@@ -1060,111 +1302,196 @@ close(Peer, Open, Out) ->
 %% as accepted and learns again that it is decided.
 -spec merge_batches([peace_storage:batch()]) -> {peace_storage:batch(), boolean()}.
 merge_batches(Batches) ->
-    {Fields, Entries} = lists:foldl(
-        fun(Batch, {Fields0, Entries0}) ->
-            {
-                maps:merge(Fields0, maps:with([promised, meta, snapshot], Batch)),
-                lists:foldl(fun({I, Entry}, Acc) -> Acc#{I => Entry} end, Entries0, maps:get(entries, Batch, []))
-            }
-        end,
-        {#{}, #{}},
-        Batches
-    ),
-    Floor =
-        case Fields of
-            #{snapshot := {Index, _}} -> Index;
-            _ -> 0
-        end,
-    Merged =
-        case lists:sort([E || E = {I, _} <- maps:to_list(Entries), I > Floor]) of
-            [] ->
-                Fields;
-            Kept when map_size(Fields) =:= 0 ->
-                case lists:all(fun({_I, Entry}) -> element(1, Entry) =:= learned end, Kept) of
-                    true -> #{entries => Kept, sync => false};
-                    false -> #{entries => Kept}
-                end;
-            Kept ->
-                Fields#{entries => Kept}
-        end,
-    {Merged, not (is_map_key(promised, Fields) orelse is_map_key(meta, Fields))}.
+    {Fields, Entries} = merge_fields_and_entries(Batches, #{}, #{}),
+    Floor = snapshot_index_of_write(Fields),
+    Kept = lists:sort([Entry || Entry = {Index, _} <- maps:to_list(Entries), Index > Floor]),
+    WithoutPromise = not (is_map_key(promised, Fields) orelse is_map_key(meta, Fields)),
+    {merged_write(Fields, Kept), WithoutPromise}.
 
-effect({send, To, {install, Index, Snapshot}}, State = #state{core = Core, transfer = Transfer0}) ->
-    %% A snapshot is not sent as one message. See `peace_transfer'.
-    {Transfer, Action} = peace_transfer:offer(To, Index, peace_core:snapshot_index(Core), Transfer0),
-    case Action of
-        none -> State#state{transfer = Transfer};
-        encode -> encode(Index, Snapshot, State#state{transfer = Transfer});
-        Send -> send_chunks([Send], State#state{transfer = Transfer})
+%% `Fields' holds the keys of the write other than `entries'. `Entries' maps
+%% an index to the entry of the write at that index.
+merge_fields_and_entries([], Fields, Entries) ->
+    {Fields, Entries};
+merge_fields_and_entries([Batch | Rest], Fields, Entries) ->
+    BatchFields = maps:with([promised, meta, snapshot], Batch),
+    BatchEntries = maps:get(entries, Batch, []),
+    Merged = maps:merge(Fields, BatchFields),
+    merge_fields_and_entries(Rest, Merged, put_entries(BatchEntries, Entries)).
+
+put_entries([], Entries) ->
+    Entries;
+put_entries([{Index, Entry} | Rest], Entries) ->
+    put_entries(Rest, Entries#{Index => Entry}).
+
+snapshot_index_of_write(#{snapshot := {Index, _Snapshot}}) ->
+    Index;
+snapshot_index_of_write(_Fields) ->
+    0.
+
+merged_write(Fields, []) ->
+    Fields;
+merged_write(Fields, Kept) when map_size(Fields) =:= 0 ->
+    case has_only_learned(Kept) of
+        true ->
+            #{entries => Kept, sync => false};
+        false ->
+            #{entries => Kept}
     end;
-effect({send, {any, Address}, Msg}, State) ->
-    envelope(peace_msg, Address, any, Msg, State);
-effect({send, To, Msg}, State) ->
-    case gated(Msg) andalso not gate_open(State) of
-        true -> State;
-        false -> envelope(peace_msg, peace_core:address(To), To, Msg, State)
-    end;
-effect({reply, undefined, _Reply}, State) ->
+merged_write(Fields, Kept) ->
+    Fields#{entries => Kept}.
+
+has_only_learned([]) ->
+    true;
+has_only_learned([{_Index, {learned, _Value}} | Rest]) ->
+    has_only_learned(Rest);
+has_only_learned([_Entry | _Rest]) ->
+    false.
+
+perform_effects([], State) ->
     State;
-effect({reply, {peace_session, Pid, Label}, Reply}, State) ->
-    %% The value came from a `peace_session' process, in a cast. The reply
-    %% is not sent if the node of the process is not connected. The process
-    %% submits the value again when no reply arrives.
-    _ = catch erlang:send(Pid, {peace_session_reply, Label, Reply}, [noconnect]),
+perform_effects([Effect | Rest], State) ->
+    perform_effects(Rest, perform_effect(Effect, State)).
+
+perform_effect({send, Member, {install, Index, Snapshot}}, State) ->
+    offer_snapshot(Member, Index, Snapshot, State);
+perform_effect({send, {any, Address}, Msg}, State) ->
+    send_envelope(peace_msg, Address, any, Msg, State);
+perform_effect({send, Member, Msg}, State) ->
+    send_msg(Member, Msg, State);
+perform_effect({reply, From, Reply}, State) ->
+    ok = reply_to_client(From, Reply),
     State;
-effect({reply, From, Reply}, State) ->
-    gen_server:reply(From, Reply),
-    State;
-effect({timer, Timer, cancel}, State) ->
-    cancel(Timer, State);
-effect({timer, Timer, reset}, State0) ->
-    State = #state{timers = Timers} = cancel(Timer, State0),
-    Ref = erlang:start_timer(duration(Timer, State), self(), Timer),
-    State#state{timers = Timers#{Timer => Ref}};
-effect({machine, Effects}, State) ->
-    lists:foreach(fun machine_effect/1, Effects),
+perform_effect({timer, Timer, cancel}, State) ->
+    cancel_timer(Timer, State);
+perform_effect({timer, Timer, reset}, State) ->
+    reset_timer(Timer, State);
+perform_effect({machine, MachineEffects}, State) ->
+    ok = perform_machine_effects(MachineEffects),
     State.
 
-%% Handles a message of a snapshot transfer. See `peace_transfer'.
-chunk(Peer, {offer, Id}, State = #state{core = Core, transfer = Transfer0}) ->
-    Now = now_ms(State#state.clock),
-    {Transfer, Sends} = peace_transfer:offered(Peer, Id, peace_core:commit_index(Core), Now, Transfer0),
-    send_chunks(Sends, State#state{transfer = Transfer});
-chunk(Peer, {chunk, Id, Offset, Bin}, State0 = #state{transfer = Transfer0}) ->
-    Now = now_ms(State0#state.clock),
-    {Transfer, Sends, Install} = peace_transfer:chunk(Peer, Id, Offset, Bin, Now, Transfer0),
-    State = send_chunks(Sends, State0#state{transfer = Transfer}),
-    case Install of
-        none ->
-            State;
-        {install, _Index, _Snapshot} ->
-            _ = ?COUNT(snapshots_received),
-            event({msg, Peer, Install}, State)
-    end;
-chunk(Peer, {request, Id, Offset}, State = #state{transfer = Transfer0}) ->
-    {Transfer, Sends} = peace_transfer:request(Peer, Id, Offset, Transfer0),
-    _ = ?COUNT(chunks_requested),
-    send_chunks(Sends, State#state{transfer = Transfer}).
+%% A snapshot is not sent as one message. See `peace_transfer'.
+offer_snapshot(Member, Index, Snapshot, State = #state{core = Core}) ->
+    SnapshotIndex = peace_core:snapshot_index(Core),
+    {Transfer, Action} = peace_transfer:offer(Member, Index, SnapshotIndex, State#state.transfer),
+    start_transfer(Action, Index, Snapshot, State#state{transfer = Transfer}).
 
-send_chunks(Sends, State) ->
-    lists:foldl(
-        fun({send, To, Msg}, State1) -> envelope(peace_chunk, peace_core:address(To), To, Msg, State1) end,
-        State,
-        Sends
-    ).
+start_transfer(none, _Index, _Snapshot, State) ->
+    State;
+start_transfer(encode, Index, Snapshot, State) ->
+    start_encoder(Index, Snapshot, State);
+start_transfer(Offer = {send, _Member, _Msg}, _Index, _Snapshot, State) ->
+    send_transfer_msgs([Offer], State).
 
 %% Starts a process that encodes a snapshot. The encoding of a large
 %% snapshot takes long, and this process must not wait for it. The start of
 %% the process copies the snapshot, except for the binaries of more than 64
 %% bytes that the snapshot contains.
-encode(Index, Snapshot, State = #state{transfer = Transfer}) ->
+start_encoder(Index, Snapshot, State = #state{transfer = Transfer}) ->
     Server = self(),
-    Bytes = peace_transfer:chunk_bytes(Transfer),
-    {_Pid, Ref} = erlang:spawn_monitor(fun() ->
-        {Chunks, Size} = peace_chunks:encode(Snapshot, Bytes),
+    ChunkBytes = peace_transfer:chunk_bytes(Transfer),
+    {_Pid, Monitor} = erlang:spawn_monitor(fun() ->
+        {Chunks, Size} = peace_chunks:encode(Snapshot, ChunkBytes),
         Server ! {peace_encoded, Index, Chunks, Size, peace_chunks:crc(Chunks)}
     end),
-    State#state{encoder = Ref}.
+    State#state{encoder = Monitor}.
+
+%% Sends a message of the protocol to a member. While the gate is closed,
+%% this function does not send a message that `is_gated_msg/1' names. See
+%% "The gate".
+send_msg(Member, Msg, State) ->
+    case is_gated_msg(Msg) andalso not gate_open(State) of
+        true ->
+            State;
+        false ->
+            send_envelope(peace_msg, peace_core:address(Member), Member, Msg, State)
+    end.
+
+%% Whether a message states a promise, an acceptance or a proposal, or asks
+%% for one.
+is_gated_msg({prepare, _Epoch, _From}) ->
+    true;
+is_gated_msg({promise, _Epoch, _Entries, _SnapshotIndex}) ->
+    true;
+is_gated_msg({propose, _Epoch, _Entries, _Commit, _Stamp}) ->
+    true;
+is_gated_msg({accept, _Epoch, _Indexes, _Stamp}) ->
+    true;
+is_gated_msg({prevote, _Epoch}) ->
+    true;
+is_gated_msg({prevote_ok, _Epoch}) ->
+    true;
+is_gated_msg(_Msg) ->
+    false.
+
+%% A value that was sent with `peace:propose_async/2' has no client to
+%% reply to.
+%%
+%% A value of a `peace_session' process came in a cast. The reply is not
+%% sent if the node of the process is not connected. The process submits
+%% the value again when no reply arrives.
+reply_to_client(undefined, _Reply) ->
+    ok;
+reply_to_client({peace_session, Pid, Label}, Reply) ->
+    _ = (catch erlang:send(Pid, {peace_session_reply, Label, Reply}, [noconnect])),
+    ok;
+reply_to_client(From, Reply) ->
+    gen_server:reply(From, Reply),
+    ok.
+
+cancel_timer(Timer, State = #state{timers = Timers}) ->
+    case maps:take(Timer, Timers) of
+        {Ref, OtherTimers} ->
+            _ = erlang:cancel_timer(Ref),
+            State#state{timers = OtherTimers};
+        error ->
+            State
+    end.
+
+reset_timer(Timer, State) ->
+    Cancelled = #state{timers = Timers} = cancel_timer(Timer, State),
+    Ref = erlang:start_timer(timer_duration(Timer, Cancelled), self(), Timer),
+    Cancelled#state{timers = Timers#{Timer => Ref}}.
+
+%% Election timeouts are randomised over [T, 2T). The randomisation prevents
+%% followers that lose their leader at the same time from splitting the vote
+%% repeatedly.
+timer_duration(election, #state{election_ms = ElectionMs}) ->
+    ElectionMs + rand:uniform(ElectionMs) - 1;
+timer_duration(heartbeat, #state{heartbeat_ms = HeartbeatMs}) ->
+    HeartbeatMs.
+
+perform_machine_effects([]) ->
+    ok;
+perform_machine_effects([{send_msg, Process, Msg} | Rest]) ->
+    _ = (catch erlang:send(Process, Msg, [noconnect])),
+    perform_machine_effects(Rest);
+perform_machine_effects([{mod_call, Module, Function, Args} | Rest]) ->
+    _ = (catch erlang:apply(Module, Function, Args)),
+    perform_machine_effects(Rest);
+perform_machine_effects([_Unknown | Rest]) ->
+    perform_machine_effects(Rest).
+
+%% This function does not walk the list with a recursion of its own.
+%% `peace_transfer' declares the receiver of a message as
+%% `peace:server_id()', but the receiver is a member. Dialyzer reports the
+%% call to `peace_core:address/1' when it can follow the type to that call.
+send_transfer_msgs(Sends, State) ->
+    lists:foldl(fun send_transfer_msg/2, State, Sends).
+
+send_transfer_msg({send, Member, Msg}, State) ->
+    send_envelope(peace_chunk, peace_core:address(Member), Member, Msg, State).
+
+%% Sends a message of the protocol or of a snapshot transfer to the server
+%% at `Address', in the version for that server. See `peace_wire'.
+send_envelope(Tag, Address, Dest, Msg, State = #state{core = Core, versions = Versions}) ->
+    Version = version_for(Address, State),
+    Body = peace_wire:encode(Version, Msg),
+    send_noconnect(Address, {Tag, Version, Versions, peace_core:id(Core), Dest, Body}, State).
+
+version_for(_Address, #state{choose_version = false, versions = {_Min, Max}}) ->
+    Max;
+version_for(Address, #state{versions = Versions, peer_versions = PeerVersions}) ->
+    peace_wire:choose(Versions, maps:get(Address, PeerVersions, undefined)).
 
 %% A server must not wait on the network. A plain send to a node that is not
 %% connected blocks the sender while the connection is set up. If the node is
@@ -1175,11 +1502,11 @@ encode(Index, Snapshot, State = #state{transfer = Transfer}) ->
 %%     message, because everything is retransmitted on the heartbeat.
 %%   - It spawns one process per unreachable node. That process connects to
 %%     the node.
-send(To = {_Name, Node}, Msg, State = #state{connecting = Connecting}) ->
-    case catch erlang:send(To, Msg, [noconnect]) of
+send_noconnect(Address = {_Name, Node}, Msg, State = #state{connecting = Connecting}) ->
+    case catch erlang:send(Address, Msg, [noconnect]) of
         noconnect when not is_map_key(Node, Connecting) ->
-            {_Pid, Ref} = erlang:spawn_monitor(fun() -> net_kernel:connect_node(Node) end),
-            State#state{connecting = Connecting#{Node => Ref}};
+            {_Pid, Monitor} = erlang:spawn_monitor(fun() -> net_kernel:connect_node(Node) end),
+            State#state{connecting = Connecting#{Node => Monitor}};
         _ ->
             State
     end.
@@ -1187,38 +1514,5 @@ send(To = {_Name, Node}, Msg, State = #state{connecting = Connecting}) ->
 %% The call to `erlang:monotonic_time/1' is module-qualified, so that a
 %% simulation can substitute its own clock. The rate is 1, except in a test
 %% build that configures a clock that drifts.
-now_ms({Num, Den}) ->
-    erlang:monotonic_time(millisecond) * Num div Den.
-
-%% Read leases assume that the servers' clocks run at nearly the same rate.
-%% A test build can give a server a clock that runs at a different rate, to
-%% test the margin of that assumption.
--ifdef(TEST).
-clock_rate(Config) -> maps:get(test_clock_rate, Config, {1, 1}).
--else.
-clock_rate(_Config) -> {1, 1}.
--endif.
-
-cancel(Timer, State = #state{timers = Timers}) ->
-    case maps:take(Timer, Timers) of
-        {Ref, Timers1} ->
-            _ = erlang:cancel_timer(Ref),
-            State#state{timers = Timers1};
-        error ->
-            State
-    end.
-
-%% Election timeouts are randomised over [T, 2T). The randomisation prevents
-%% followers that lose their leader at the same time from splitting the vote
-%% repeatedly.
-duration(election, #state{election_ms = Ms}) -> Ms + rand:uniform(Ms) - 1;
-duration(heartbeat, #state{heartbeat_ms = Ms}) -> Ms.
-
-machine_effect({send_msg, Dest, Msg}) ->
-    _ = (catch erlang:send(Dest, Msg, [noconnect])),
-    ok;
-machine_effect({mod_call, Mod, Fun, Args}) ->
-    _ = (catch erlang:apply(Mod, Fun, Args)),
-    ok;
-machine_effect(_Unknown) ->
-    ok.
+now_ms({Numerator, Denominator}) ->
+    erlang:monotonic_time(millisecond) * Numerator div Denominator.

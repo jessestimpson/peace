@@ -214,7 +214,7 @@ A client can also assign the sequence numbers itself, with
 | `{error, {session_superseded, Last}}` | The value is a copy of a value that was applied. The servers no longer hold the reply. |
 | `{error, {session_gap, 0}}`, for a client that has received a reply | The cluster evicted the session. See `max_sessions`. |
 
-The rules are in "Sessions" in [peace_core](src/peace_core.erl). The session
+The rules are in [peace_core_sessions](src/peace_core_sessions.erl). The session
 process is [peace_session](src/peace_session.erl).
 
 ### Snapshots
@@ -911,6 +911,11 @@ Requirements:
 |---|---|
 | [src/peace.erl](src/peace.erl) | Client API |
 | [src/peace_core.erl](src/peace_core.erl) | The protocol, as a pure function from an event and a state to a new state and a list of effects |
+| [src/peace_core_membership.erl](src/peace_core_membership.erl) | The part of the protocol that forms a cluster and changes the configuration |
+| [src/peace_core_learner.erl](src/peace_core_learner.erl) | The part of the protocol that applies decided values to the state machine |
+| [src/peace_core_config.erl](src/peace_core_config.erl) | The configurations that a server knows, and the quorums of the configuration in force |
+| [src/peace_core_sessions.erl](src/peace_core_sessions.erl) | The session table of a server, and the rules for a value with a session |
+| [src/peace_core_lease.erl](src/peace_core_lease.erl) | The read lease of a server |
 | [src/peace_server.erl](src/peace_server.erl) | The `gen_server` that performs the effects: storage writes, timers and sends |
 | [src/peace_writer.erl](src/peace_writer.erl) | The storage process of a server. It calls the storage backend. |
 | [src/peace_transfer.erl](src/peace_transfer.erl) | The transfer of a snapshot between two servers, in chunks |
@@ -919,7 +924,7 @@ Requirements:
 | [src/peace_machine.erl](src/peace_machine.erl) | The state machine behaviour |
 | [src/peace_storage.erl](src/peace_storage.erl) | The storage behaviour. The three backends are in separate modules. |
 | [bench/](bench/README.md) | A key-value state machine, a benchmark harness and the benchmark results |
-| [formal/FlexiblePaxos.tla](formal/FlexiblePaxos.tla) | TLA+ model of the protocol. Comments in `peace_core` name the model action each clause implements. |
+| [formal/FlexiblePaxos.tla](formal/FlexiblePaxos.tla) | TLA+ model of the protocol. Comments in `peace_core`, `peace_core_membership` and `peace_core_config` name the model action that each function implements. |
 | [formal/FlexiblePaxosInd.tla](formal/FlexiblePaxosInd.tla) | The protocol model restated for Apalache, with the inductive invariant |
 | [formal/Reconfig.tla](formal/Reconfig.tla) | TLA+ model of membership change |
 | [formal/Replace.tla](formal/Replace.tla) | TLA+ model of the replacement of a member that lost its state |

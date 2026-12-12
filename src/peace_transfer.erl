@@ -100,7 +100,16 @@
 %% </ul>
 -module(peace_transfer).
 
--export([new/2, chunk_bytes/1, offer/4, encoded/5, encode_failed/1, request/4, offered/5, chunk/6]).
+-export([
+    new/2,
+    chunk_bytes/1,
+    offer/4,
+    encoded/5,
+    encode_failed/1,
+    request/4,
+    offered/5,
+    chunk/4
+]).
 -export_type([t/0, msg/0, id/0]).
 
 -type peer() :: peace:server_id().
@@ -114,7 +123,8 @@
     | {request, id(), Offset :: non_neg_integer()}
     | {chunk, id(), Offset :: non_neg_integer(), binary()}.
 
--record(out, {
+%% The encoded snapshot that the sender keeps.
+-record(outgoing, {
     id :: id(),
     %% The chunks of the encoding. Every chunk except the last chunk holds
     %% `chunk_bytes' bytes.
@@ -123,7 +133,8 @@
     readers :: [peer()]
 }).
 
--record(in, {
+%% The transfer that the receiver receives.
+-record(incoming, {
     peer :: peer(),
     id :: id(),
     %% The chunks that were received, in reverse order.
@@ -139,8 +150,10 @@
 -record(transfer, {
     chunk_bytes :: pos_integer(),
     retry_ms :: pos_integer(),
-    out :: undefined | {encoding, peace:index(), [peer()]} | #out{},
-    in :: undefined | #in{}
+    %% `{encoding, Index, Peers}' means that the caller encodes the snapshot
+    %% as of `Index', and that the receivers `Peers' wait for the offer.
+    outgoing :: undefined | {encoding, peace:index(), [peer()]} | #outgoing{},
+    incoming :: undefined | #incoming{}
 }).
 
 -opaque t() :: #transfer{}.
@@ -153,12 +166,8 @@ new(ChunkBytes, RetryMs) ->
 
 %% @doc The size of a chunk in bytes.
 -spec chunk_bytes(t()) -> pos_integer().
-chunk_bytes(#transfer{chunk_bytes = Bytes}) ->
-    Bytes.
-
-%% ---------------------------------------------------------------------------
-%% The sender
-%% ---------------------------------------------------------------------------
+chunk_bytes(#transfer{chunk_bytes = ChunkBytes}) ->
+    ChunkBytes.
 
 %% @doc `peace_core' sent a snapshot as of `Index' to `Peer'. `Floor' is
 %% the snapshot index of this server: the log holds the entries above
@@ -166,35 +175,43 @@ chunk_bytes(#transfer{chunk_bytes = Bytes}) ->
 %%
 %% The result `encode' means that the caller must encode the snapshot and
 %% call `encoded/5'.
--spec offer(peer(), peace:index(), peace:index(), t()) -> {t(), encode | none | {send, peer(), msg()}}.
-offer(Peer, _Index, Floor, T = #transfer{out = Out = #out{id = Id = {Cached, _, _}, readers = Readers}}) when
-    Cached >= Floor
-->
-    {T#transfer{out = Out#out{readers = lists:usort([Peer | Readers])}}, {send, Peer, {offer, Id}}};
-offer(Peer, _Index, _Floor, T = #transfer{out = {encoding, Encoding, Peers}}) ->
-    {T#transfer{out = {encoding, Encoding, lists:usort([Peer | Peers])}}, none};
-offer(Peer, Index, _Floor, T) ->
-    {T#transfer{out = {encoding, Index, [Peer]}}, encode}.
+-spec offer(peer(), peace:index(), peace:index(), t()) ->
+    {t(), encode | none | {send, peer(), msg()}}.
+offer(Peer, Index, Floor, Transfer = #transfer{outgoing = Outgoing}) ->
+    case Outgoing of
+        #outgoing{id = {EncodedIndex, _Size, _Crc}} when EncodedIndex >= Floor ->
+            offer_encoded_snapshot(Peer, Outgoing, Transfer);
+        {encoding, EncodingIndex, Peers} ->
+            Waiting = {encoding, EncodingIndex, lists:usort([Peer | Peers])},
+            {Transfer#transfer{outgoing = Waiting}, none};
+        _ ->
+            {Transfer#transfer{outgoing = {encoding, Index, [Peer]}}, encode}
+    end.
+
+offer_encoded_snapshot(Peer, Outgoing = #outgoing{id = Id, readers = Readers}, Transfer) ->
+    Offered = Outgoing#outgoing{readers = lists:usort([Peer | Readers])},
+    {Transfer#transfer{outgoing = Offered}, {send, Peer, {offer, Id}}}.
 
 %% @doc The snapshot as of `Index' was encoded with
 %% `peace_chunks:encode/2'. Returns the offer for each receiver that waits.
 -spec encoded(peace:index(), [iodata()], non_neg_integer(), non_neg_integer(), t()) ->
     {t(), [{send, peer(), msg()}]}.
-encoded(Index, Chunks, Size, Crc, T = #transfer{out = {encoding, Index, Peers}}) ->
+encoded(Index, Chunks, Size, Crc, Transfer = #transfer{outgoing = {encoding, Encoding, Peers}}) when
+    Encoding =:= Index
+->
     Id = {Index, Size, Crc},
-    {T#transfer{out = #out{id = Id, chunks = list_to_tuple(Chunks), readers = Peers}}, [
-        {send, Peer, {offer, Id}}
-     || Peer <- Peers
-    ]};
-encoded(_Index, _Chunks, _Size, _Crc, T) ->
-    {T, []}.
+    Outgoing = #outgoing{id = Id, chunks = list_to_tuple(Chunks), readers = Peers},
+    Offers = [{send, Peer, {offer, Id}} || Peer <- Peers],
+    {Transfer#transfer{outgoing = Outgoing}, Offers};
+encoded(_Index, _Chunks, _Size, _Crc, Transfer) ->
+    {Transfer, []}.
 
 %% @doc The encoding failed. A later `offer/4' starts the encoding again.
 -spec encode_failed(t()) -> t().
-encode_failed(T = #transfer{out = {encoding, _Index, _Peers}}) ->
-    T#transfer{out = undefined};
-encode_failed(T) ->
-    T.
+encode_failed(Transfer = #transfer{outgoing = {encoding, _Index, _Peers}}) ->
+    Transfer#transfer{outgoing = undefined};
+encode_failed(Transfer) ->
+    Transfer.
 
 %% @doc `Peer' asked for the chunk at `Offset' of the transfer `Id'.
 -spec request(peer(), id(), non_neg_integer(), t()) -> {t(), [{send, peer(), msg()}]}.
@@ -202,83 +219,116 @@ request(
     Peer,
     Id = {_Index, Size, _Crc},
     Offset,
-    T = #transfer{out = Out = #out{id = Id, chunks = Chunks}, chunk_bytes = Bytes}
+    Transfer = #transfer{outgoing = #outgoing{id = EncodedId}, chunk_bytes = ChunkBytes}
 ) when
-    Offset < Size, Offset rem Bytes =:= 0
+    EncodedId =:= Id, Offset < Size, Offset rem ChunkBytes =:= 0
 ->
-    Send = {send, Peer, {chunk, Id, Offset, iolist_to_binary(element(Offset div Bytes + 1, Chunks))}},
-    case Offset + Bytes >= Size of
-        true ->
-            case lists:delete(Peer, Out#out.readers) of
-                [] -> {T#transfer{out = undefined}, [Send]};
-                Readers -> {T#transfer{out = Out#out{readers = Readers}}, [Send]}
-            end;
-        false ->
-            {T, [Send]}
-    end;
-request(_Peer, _Id, _Offset, T) ->
-    {T, []}.
+    send_chunk(Peer, Id, Offset, Transfer);
+request(_Peer, _Id, _Offset, Transfer) ->
+    {Transfer, []}.
 
-%% ---------------------------------------------------------------------------
-%% The receiver
-%% ---------------------------------------------------------------------------
+send_chunk(Peer, Id = {_Index, Size, _Crc}, Offset, Transfer) ->
+    #transfer{outgoing = #outgoing{chunks = Chunks}, chunk_bytes = ChunkBytes} = Transfer,
+    Chunk = iolist_to_binary(element(Offset div ChunkBytes + 1, Chunks)),
+    Send = {send, Peer, {chunk, Id, Offset, Chunk}},
+    case Offset + ChunkBytes >= Size of
+        true ->
+            {remove_reader(Peer, Transfer), [Send]};
+        false ->
+            {Transfer, [Send]}
+    end.
+
+%% `Peer' asked for the last chunk. The sender discards the encoded snapshot
+%% when no reader is left.
+remove_reader(Peer, Transfer = #transfer{outgoing = Outgoing}) ->
+    case lists:delete(Peer, Outgoing#outgoing.readers) of
+        [] ->
+            Transfer#transfer{outgoing = undefined};
+        Readers ->
+            Transfer#transfer{outgoing = Outgoing#outgoing{readers = Readers}}
+    end.
 
 %% @doc `Peer' offered the transfer `Id'. `Commit' is the commit index of
 %% this server, and `Now' is the clock reading in milliseconds.
 -spec offered(peer(), id(), peace:index(), integer(), t()) -> {t(), [{send, peer(), msg()}]}.
-offered(_Peer, {Index, _Size, _Crc}, Commit, _Now, T) when Index =< Commit ->
-    {T, []};
-offered(Peer, Id, _Commit, Now, T = #transfer{in = undefined}) ->
-    start(Peer, Id, Now, T);
-offered(Peer, Id, _Commit, Now, T = #transfer{in = In = #in{peer = Peer, id = Id}, retry_ms = RetryMs}) ->
-    case Now - In#in.asked >= RetryMs of
-        true -> {T#transfer{in = In#in{asked = Now}}, [{send, Peer, {request, Id, In#in.offset}}]};
-        false -> {T, []}
-    end;
-offered(Peer, Id = {Index, _, _}, _Commit, Now, T = #transfer{in = In, retry_ms = RetryMs}) ->
-    #in{id = {Receiving, _, _}, asked = Asked} = In,
-    case Index > Receiving orelse Now - Asked >= RetryMs of
-        true -> start(Peer, Id, Now, T);
-        false -> {T, []}
+offered(_Peer, {Index, _Size, _Crc}, Commit, _Now, Transfer) when Index =< Commit ->
+    {Transfer, []};
+offered(Peer, Id, _Commit, Now, Transfer = #transfer{incoming = undefined}) ->
+    start_receiving(Peer, Id, Now, Transfer);
+offered(Peer, Id, _Commit, Now, Transfer = #transfer{incoming = Incoming}) ->
+    case Incoming of
+        #incoming{peer = Peer, id = Id} ->
+            offered_same_transfer(Now, Transfer);
+        #incoming{} ->
+            offered_other_transfer(Peer, Id, Now, Transfer)
     end.
 
-%% @doc A chunk arrived from `Peer'. The third element of the result is the
-%% `install' message for `peace_core', after the last chunk.
--spec chunk(peer(), id(), non_neg_integer(), binary(), integer(), t()) ->
+offered_same_transfer(Now, Transfer = #transfer{incoming = Incoming, retry_ms = RetryMs}) ->
+    #incoming{peer = Peer, id = Id, offset = Offset, asked = Asked} = Incoming,
+    case Now - Asked >= RetryMs of
+        true ->
+            Asking = Incoming#incoming{asked = Now},
+            {Transfer#transfer{incoming = Asking}, [{send, Peer, {request, Id, Offset}}]};
+        false ->
+            {Transfer, []}
+    end.
+
+offered_other_transfer(Peer, Id = {OfferedIndex, _Size, _Crc}, Now, Transfer) ->
+    #transfer{incoming = Incoming, retry_ms = RetryMs} = Transfer,
+    #incoming{id = {ReceivingIndex, _, _}, asked = Asked} = Incoming,
+    case OfferedIndex > ReceivingIndex orelse Now - Asked >= RetryMs of
+        true ->
+            start_receiving(Peer, Id, Now, Transfer);
+        false ->
+            {Transfer, []}
+    end.
+
+start_receiving(Peer, Id, Now, Transfer) ->
+    Incoming = #incoming{peer = Peer, id = Id, asked = Now},
+    {Transfer#transfer{incoming = Incoming}, [{send, Peer, {request, Id, 0}}]}.
+
+%% @doc The message `chunk' arrived from `Peer'. The third element of the
+%% result is the `install' message for `peace_core', after the last chunk.
+-spec chunk(peer(), {chunk, id(), non_neg_integer(), binary()}, integer(), t()) ->
     {t(), [{send, peer(), msg()}], none | {install, peace:index(), peace_core:snapshot()}}.
-chunk(Peer, Id, Offset, Bin, Now, T = #transfer{in = In = #in{peer = Peer, id = Id, offset = Offset}}) when
-    byte_size(Bin) > 0
+chunk(Peer, {chunk, Id, Offset, Chunk}, Now, Transfer = #transfer{incoming = Incoming}) ->
+    case Incoming of
+        #incoming{peer = Peer, id = Id, offset = Offset} when byte_size(Chunk) > 0 ->
+            chunk_stored(store_chunk(Chunk, Now, Incoming), Transfer);
+        _ ->
+            %% The chunk belongs to another transfer, or the chunk arrived twice.
+            {Transfer, [], none}
+    end.
+
+store_chunk(Chunk, Now, Incoming = #incoming{chunks = Chunks, offset = Offset, crc = Crc}) ->
+    Incoming#incoming{
+        chunks = [Chunk | Chunks],
+        offset = Offset + byte_size(Chunk),
+        crc = erlang:crc32(Crc, Chunk),
+        asked = Now
+    }.
+
+chunk_stored(Incoming = #incoming{id = {_Index, Size, _Crc}, offset = Offset}, Transfer) when
+    Offset < Size
 ->
-    accept(
-        In#in{
-            chunks = [Bin | In#in.chunks],
-            offset = Offset + byte_size(Bin),
-            crc = erlang:crc32(In#in.crc, Bin),
-            asked = Now
-        },
-        T
-    );
-chunk(_Peer, _Id, _Offset, _Bin, _Now, T) ->
-    %% A chunk of another transfer, or a chunk that arrived twice.
-    {T, [], none}.
+    #incoming{peer = Peer, id = Id} = Incoming,
+    {Transfer#transfer{incoming = Incoming}, [{send, Peer, {request, Id, Offset}}], none};
+chunk_stored(Incoming = #incoming{id = {Index, Size, Crc}}, Transfer) ->
+    #incoming{offset = Offset, crc = ReceivedCrc, chunks = Chunks} = Incoming,
+    case Offset =:= Size andalso ReceivedCrc =:= Crc of
+        true ->
+            {Transfer#transfer{incoming = undefined}, [], install_message(Index, Chunks)};
+        false ->
+            %% The bytes are not the bytes that the sender announced.
+            {Transfer#transfer{incoming = undefined}, [], none}
+    end.
 
-%% ---------------------------------------------------------------------------
-%% Internals
-%% ---------------------------------------------------------------------------
-
-start(Peer, Id, Now, T) ->
-    {T#transfer{in = #in{peer = Peer, id = Id, asked = Now}}, [{send, Peer, {request, Id, 0}}]}.
-
-accept(In = #in{peer = Peer, id = Id = {_Index, Size, _Crc}, offset = Offset}, T) when Offset < Size ->
-    {T#transfer{in = In}, [{send, Peer, {request, Id, Offset}}], none};
-accept(#in{id = {Index, Size, Crc}, offset = Size, crc = Crc, chunks = Chunks}, T) ->
-    Install =
-        try peace_chunks:decode(lists:reverse(Chunks)) of
-            Snapshot -> {install, Index, Snapshot}
-        catch
-            error:badarg -> none
-        end,
-    {T#transfer{in = undefined}, [], Install};
-accept(_In, T) ->
-    %% The bytes are not the bytes that the sender announced.
-    {T#transfer{in = undefined}, [], none}.
+%% `Chunks' holds the chunks in reverse order.
+install_message(Index, Chunks) ->
+    try peace_chunks:decode(lists:reverse(Chunks)) of
+        Snapshot ->
+            {install, Index, Snapshot}
+    catch
+        error:badarg ->
+            none
+    end.

@@ -142,13 +142,25 @@
 %% eta without the harness of peace.
 -define(COUNT(Key),
     case ets:whereis(peace_dst_stats) of
-        undefined -> ok;
-        _ -> _ = ets:update_counter(peace_dst_stats, Key, 1, {Key, 0}), ok
+        undefined ->
+            ok;
+        _ ->
+            _ = ets:update_counter(peace_dst_stats, Key, 1, {Key, 0}),
+            ok
     end
 ).
 -else.
 -define(COUNT(Key), ok).
 -endif.
+
+%% The process that receives the result of a value.
+-type reply_to() :: {call, gen_server:from()} | {cast, pid(), reference()}.
+
+%% A value that waits for a sequence number. `CastFrom' is the call of
+%% `cast/2' that returns when the value has a sequence number. `CastFrom' is
+%% `undefined' for a value of `call/3'.
+-type waiting_value() ::
+    {peace_machine:value(), reply_to(), CastFrom :: gen_server:from() | undefined}.
 
 -record(state, {
     servers :: [peace:server_id()],
@@ -167,7 +179,7 @@
     pending = #{} :: #{pos_integer() => {peace_machine:value(), reply_to()}},
     %% The values that wait for a sequence number, oldest first. A value
     %% waits while `window' values have no reply.
-    waiting = queue:new() :: queue:queue({peace_machine:value(), reply_to(), gen_server:from() | undefined}),
+    waiting = queue:new() :: queue:queue(waiting_value()),
     round = 0 :: non_neg_integer(),
     %% The value of `low' when the current round started.
     round_low = 1 :: pos_integer(),
@@ -189,12 +201,6 @@
     errors = 0 :: non_neg_integer()
 }).
 
--type reply_to() :: {call, gen_server:from()} | {cast, pid(), reference()}.
-
-%% ---------------------------------------------------------------------------
-%% API
-%% ---------------------------------------------------------------------------
-
 -spec start_link([peace:server_id()], opts()) -> {ok, pid()} | {error, term()}.
 start_link(Servers = [_ | _], Opts) when is_map(Opts) ->
     gen_server:start_link(?MODULE, {Servers, Opts}, []).
@@ -210,8 +216,10 @@ call(Session, Value, Timeout) ->
     try
         gen_server:call(Session, {call, Value}, Timeout)
     catch
-        exit:{timeout, _} -> {timeout, Session};
-        exit:{_Reason, _} -> {error, session_closed}
+        exit:{timeout, _} ->
+            {timeout, Session};
+        exit:{_Reason, _} ->
+            {error, session_closed}
     end.
 
 %% @doc Submits a value. Returns when the value has a sequence number. The
@@ -222,213 +230,263 @@ cast(Session, Value) ->
     try
         ok = gen_server:call(Session, {cast, self(), Ref, Value}, infinity)
     catch
-        exit:{_Reason, _} -> self() ! {peace_reply, Ref, {error, session_closed}}
+        exit:{_Reason, _} ->
+            self() ! {peace_reply, Ref, {error, session_closed}}
     end,
     Ref.
 
-%% ---------------------------------------------------------------------------
-%% gen_server
-%% ---------------------------------------------------------------------------
-
 init({Servers, Opts}) ->
     process_flag(trap_exit, true),
-    Id =
-        case Opts of
-            #{id := Given} -> Given;
-            _ -> {node(), erlang:system_time(), erlang:unique_integer()}
-        end,
+    Id = session_id(Opts),
+    Window = maps:get(window, Opts, ?DEFAULT_SESSION_WINDOW),
     {ok, #state{
         servers = Servers,
         target = hd(Servers),
         id = Id,
-        window = maps:get(window, Opts, ?DEFAULT_SESSION_WINDOW),
-        limit = maps:get(window, Opts, ?DEFAULT_SESSION_WINDOW),
+        window = Window,
+        limit = Window,
         retry_ms = maps:get(retry_ms, Opts, ?DEFAULT_ELECTION_TIMEOUT_MS)
     }}.
 
+session_id(#{id := Id}) ->
+    Id;
+session_id(_Opts) ->
+    {node(), erlang:system_time(), erlang:unique_integer()}.
+
 handle_call({call, Value}, From, State) ->
-    {noreply, admit(enqueue({Value, {call, From}, undefined}, State))};
+    Waiting = {Value, {call, From}, undefined},
+    {noreply, assign_sequence_numbers(enqueue(Waiting, State))};
 handle_call({cast, Pid, Ref, Value}, From, State) ->
-    {noreply, admit(enqueue({Value, {cast, Pid, Ref}, From}, State))};
+    Waiting = {Value, {cast, Pid, Ref}, From},
+    {noreply, assign_sequence_numbers(enqueue(Waiting, State))};
 handle_call(_Other, _From, State) ->
     {reply, {error, unknown_call}, State}.
+
+enqueue(WaitingValue, State = #state{waiting = Waiting}) ->
+    State#state{waiting = queue:in(WaitingValue, Waiting)}.
 
 handle_cast(_Other, State) ->
     {noreply, State}.
 
-handle_info({peace_session_reply, {Incarnation, Round, Seq}, Result}, State = #state{incarnation = Incarnation}) ->
+handle_info({peace_session_reply, {Incarnation, Round, Seq}, Result}, State) when
+    Incarnation =:= State#state.incarnation
+->
     case is_map_key(Seq, State#state.pending) of
-        true -> {noreply, reply(Seq, Round, Result, State)};
-        false -> {noreply, State}
+        true ->
+            {noreply, handle_reply(Seq, Round, Result, State)};
+        false ->
+            {noreply, State}
     end;
-handle_info({timeout, Ref, resend}, State = #state{resend = Ref}) ->
+handle_info({timeout, Ref, resend}, State = #state{resend = Resend}) when Ref =:= Resend ->
     {noreply, new_round(State#state{resend = undefined})};
-handle_info({timeout, Ref, tick}, State = #state{tick = Ref, pending = Pending}) when map_size(Pending) =:= 0 ->
-    {noreply, State#state{tick = undefined, progress = false, hops = 0}};
-handle_info({timeout, Ref, tick}, State = #state{tick = Ref, progress = true}) ->
-    {noreply, start_tick(State#state{progress = false, hops = 0})};
-handle_info({timeout, Ref, tick}, State = #state{tick = Ref, servers = Servers, target = Target}) ->
-    %% No value received a reply in the retry time.
-    {noreply, new_round(start_tick(State#state{target = next(Target, Servers), hops = 0}))};
+handle_info({timeout, Ref, tick}, State = #state{tick = Tick}) when Ref =:= Tick ->
+    {noreply, retry_time_ended(State)};
 handle_info(_Other, State) ->
     {noreply, State}.
 
-terminate(_Reason, State = #state{pending = Pending, waiting = Waiting, tick = Tick}) ->
+retry_time_ended(State = #state{pending = Pending}) when map_size(Pending) =:= 0 ->
+    State#state{tick = undefined, progress = false, hops = 0};
+retry_time_ended(State = #state{progress = true}) ->
+    start_tick(State#state{progress = false, hops = 0});
+retry_time_ended(State = #state{servers = Servers, target = Target}) ->
+    %% No value received a reply in the retry time.
+    NextTarget = next_server(Target, Servers),
+    new_round(start_tick(State#state{target = NextTarget, hops = 0})).
+
+next_server(Target, Servers) ->
+    case lists:dropwhile(fun(Server) -> Server =/= Target end, Servers) of
+        [Target, Next | _] ->
+            Next;
+        _ ->
+            hd(Servers)
+    end.
+
+terminate(_Reason, State = #state{pending = Pending, waiting = Waiting}) ->
     _ = cancel_resend(State),
-    _ = Tick =/= undefined andalso erlang:cancel_timer(Tick),
-    Closed = {error, session_closed},
-    _ = [deliver(ReplyTo, Closed) || {_Value, ReplyTo} <- maps:values(Pending)],
-    _ = [
-        begin
-            _ = Admission =/= undefined andalso gen_server:reply(Admission, ok),
-            deliver(ReplyTo, Closed)
-        end
-     || {_Value, ReplyTo, Admission} <- queue:to_list(Waiting)
-    ],
+    cancel_tick(State),
+    deliver_to_pending(maps:values(Pending), {error, session_closed}),
+    close_waiting(queue:to_list(Waiting)),
     ok.
 
-%% ---------------------------------------------------------------------------
-%% Submission
-%% ---------------------------------------------------------------------------
+cancel_tick(#state{tick = undefined}) ->
+    ok;
+cancel_tick(#state{tick = Tick}) ->
+    _ = erlang:cancel_timer(Tick),
+    ok.
 
-enqueue(Item, State = #state{waiting = Waiting}) ->
-    State#state{waiting = queue:in(Item, Waiting)}.
+close_waiting([]) ->
+    ok;
+close_waiting([{_Value, ReplyTo, CastFrom} | Rest]) ->
+    reply_to_cast_call(CastFrom),
+    deliver_result(ReplyTo, {error, session_closed}),
+    close_waiting(Rest).
 
 %% Gives a sequence number to each waiting value, oldest first, while fewer
-%% than `window' values have no reply.
-admit(State = #state{next = Next, low = Low, window = Window, waiting = Waiting, pending = Pending}) when
+%% than `window' values have no reply. Then sends the values that may be
+%% sent.
+assign_sequence_numbers(State = #state{next = Next, low = Low, window = Window}) when
     Next - Low < Window
 ->
+    #state{waiting = Waiting, pending = Pending} = State,
     case queue:out(Waiting) of
-        {{value, {Value, ReplyTo, Admission}}, Rest} ->
-            _ = Admission =/= undefined andalso gen_server:reply(Admission, ok),
-            State1 = State#state{next = Next + 1, pending = Pending#{Next => {Value, ReplyTo}}, waiting = Rest},
-            admit(ensure_tick(State1));
+        {{value, {Value, ReplyTo, CastFrom}}, StillWaiting} ->
+            reply_to_cast_call(CastFrom),
+            Assigned = State#state{
+                next = Next + 1,
+                pending = Pending#{Next => {Value, ReplyTo}},
+                waiting = StillWaiting
+            },
+            assign_sequence_numbers(ensure_tick(Assigned));
         {empty, _} ->
-            pump(State)
+            send_within_limit(State)
     end;
-admit(State) ->
-    pump(State).
+assign_sequence_numbers(State) ->
+    send_within_limit(State).
+
+reply_to_cast_call(undefined) ->
+    ok;
+reply_to_cast_call(CastFrom) ->
+    gen_server:reply(CastFrom, ok),
+    ok.
+
+ensure_tick(State = #state{tick = undefined}) ->
+    start_tick(State);
+ensure_tick(State) ->
+    State.
+
+start_tick(State = #state{retry_ms = RetryMs}) ->
+    State#state{tick = erlang:start_timer(RetryMs, self(), tick)}.
 
 %% Sends the values that are inside the limit and that were not sent in the
 %% current round, in the order of the sequence numbers. No value is sent
 %% while a new round is about to start. The new round sends the values.
-pump(State = #state{resend = undefined, sent = Sent, low = Low, next = Next, limit = Limit, pending = Pending}) ->
+send_within_limit(State = #state{resend = undefined, sent = Sent, low = Low}) ->
+    #state{next = Next, limit = Limit} = State,
     Last = min(Next - 1, Low + Limit - 1),
-    _ = [send(Seq, State) || Seq <- lists:seq(max(Sent + 1, Low), Last, 1), is_map_key(Seq, Pending)],
+    send_values(lists:seq(max(Sent + 1, Low), Last, 1), State),
     State#state{sent = max(Sent, Last)};
-pump(State) ->
+send_within_limit(State) ->
     State.
 
-send(Seq, #state{target = Target, id = Id, incarnation = Incarnation, round = Round, pending = Pending}) ->
-    #{Seq := {Value, _ReplyTo}} = Pending,
+send_values([], _State) ->
+    ok;
+send_values([Seq | Rest], State = #state{pending = Pending}) ->
+    case is_map_key(Seq, Pending) of
+        true ->
+            send_value(Seq, State),
+            send_values(Rest, State);
+        false ->
+            send_values(Rest, State)
+    end.
+
+send_value(Seq, State = #state{target = Target, id = Id, incarnation = Incarnation}) ->
+    #state{round = Round, pending = #{Seq := {Value, _ReplyTo}}} = State,
     From = {peace_session, self(), {Incarnation, Round, Seq}},
     gen_server:cast(Target, {value, From, Value, {{Id, Incarnation}, Seq}}).
 
 %% Starts a round. Sends the values that have no reply and that are inside
 %% the limit, in the order of the sequence numbers.
-new_round(State0 = #state{round = Round, low = Low, pending = Pending}) ->
-    State = cancel_resend(State0#state{round = Round + 1, round_low = Low, sent = Low - 1}),
+new_round(State = #state{round = Round, low = Low, pending = Pending}) ->
+    Started = cancel_resend(State#state{round = Round + 1, round_low = Low, sent = Low - 1}),
     _ = map_size(Pending) > 0 andalso ?COUNT(session_rounds),
-    pump(State).
+    send_within_limit(Started).
 
-%% Starts the delay before a new round, after an error reply. See
-%% "Overload".
-backoff(State = #state{resend = undefined, errors = Errors, retry_ms = RetryMs}) ->
-    Longest = min(RetryMs, ?BACKOFF_MS bsl min(Errors, 16)),
-    Half = Longest div 2,
-    schedule_resend(Half + rand:uniform(Longest - Half + 1) - 1, State#state{errors = Errors + 1});
-backoff(State) ->
-    State.
-
-schedule_resend(Ms, State = #state{resend = undefined}) ->
-    State#state{resend = erlang:start_timer(Ms, self(), resend)};
-schedule_resend(_Ms, State) ->
-    State.
-
-cancel_resend(State = #state{resend = undefined}) ->
-    State;
-cancel_resend(State = #state{resend = Ref}) ->
-    _ = erlang:cancel_timer(Ref),
-    State#state{resend = undefined}.
-
-ensure_tick(State = #state{tick = undefined}) -> start_tick(State);
-ensure_tick(State) -> State.
-
-start_tick(State = #state{retry_ms = Ms}) ->
-    State#state{tick = erlang:start_timer(Ms, self(), tick)}.
-
-next(Target, Servers) ->
-    case lists:dropwhile(fun(Server) -> Server =/= Target end, Servers) of
-        [Target, Next | _] -> Next;
-        _ -> hd(Servers)
-    end.
-
-%% ---------------------------------------------------------------------------
-%% Replies
-%% ---------------------------------------------------------------------------
-
-%% `Seq' has no reply yet.
-reply(Seq, _Round, {ok, Reply, _Leader}, State) ->
-    admit(complete(Seq, {ok, Reply}, State));
-reply(Seq, _Round, {error, {session_superseded, _Last}} = Applied, State) ->
+%% `Seq' has no reply yet. See "Requests and replies" in the module
+%% documentation for the replies that start a new round.
+handle_reply(Seq, _Round, {ok, Reply, _Leader}, State) ->
+    assign_sequence_numbers(complete_value(Seq, {ok, Reply}, State));
+handle_reply(Seq, _Round, Applied = {error, {session_superseded, _Last}}, State) ->
     %% The value was applied. The servers no longer hold the reply.
-    admit(complete(Seq, Applied, State));
-reply(_Seq, Round, _Error, State = #state{round = Current}) when Round =/= Current ->
+    assign_sequence_numbers(complete_value(Seq, Applied, State));
+handle_reply(_Seq, Round, _Error, State = #state{round = Current}) when Round =/= Current ->
     State;
-reply(_Seq, _Round, {error, {session_gap, Last}}, State = #state{round_low = Low}) when Last < Low - 1 ->
+handle_reply(_Seq, _Round, {error, {session_gap, Last}}, State = #state{round_low = Low}) when
+    Last < Low - 1
+->
     %% Every value below `Low' was applied before this round started. A
     %% server that holds the session therefore answers with a `Last' of at
     %% least `Low - 1'. The session was evicted.
-    admit(evicted(State));
-reply(_Seq, _Round, {error, {session_gap, _Last}}, State) ->
+    assign_sequence_numbers(restart_after_eviction(State));
+handle_reply(_Seq, _Round, {error, {session_gap, _Last}}, State) ->
     _ = ?COUNT(session_gaps),
     schedule_resend(0, State);
-reply(_Seq, _Round, {error, {not_leader, Leader}}, State = #state{target = Target, hops = Hops}) when
-    Leader =/= undefined, Leader =/= Target, Hops < ?MAX_HOPS
-->
-    schedule_resend(0, State#state{target = Leader, hops = Hops + 1});
-reply(_Seq, _Round, {error, {not_leader, _Leader}}, State) ->
-    %% The retry time selects the next server.
-    State;
-reply(_Seq, _Round, {error, overloaded}, State = #state{resend = undefined, limit = Limit}) ->
+handle_reply(_Seq, _Round, {error, {not_leader, Leader}}, State) ->
+    follow_leader(Leader, State);
+handle_reply(_Seq, _Round, {error, overloaded}, State = #state{resend = undefined}) ->
     _ = ?COUNT(session_overloaded),
-    backoff(State#state{limit = max(1, Limit div 2)});
-reply(_Seq, _Round, {error, _Reason}, State) ->
-    backoff(State).
+    start_backoff(State#state{limit = max(1, State#state.limit div 2)});
+handle_reply(_Seq, _Round, {error, _Reason}, State) ->
+    start_backoff(State).
 
-complete(Seq, Result, State = #state{pending = Pending0, low = Low0, next = Next}) ->
-    {{_Value, ReplyTo}, Pending} = maps:take(Seq, Pending0),
-    deliver(ReplyTo, Result),
+complete_value(Seq, Result, State = #state{pending = Pending, low = Low, next = Next}) ->
     #state{limit = Limit, window = Window} = State,
+    {{_Value, ReplyTo}, StillPending} = maps:take(Seq, Pending),
+    deliver_result(ReplyTo, Result),
     State#state{
-        pending = Pending,
-        low = low(Low0, Next, Pending),
+        pending = StillPending,
+        low = lowest_without_reply(Low, Next, StillPending),
         progress = true,
         errors = 0,
         limit = min(Window, Limit + 1)
     }.
 
-low(Low, Next, Pending) when Low < Next, not is_map_key(Low, Pending) ->
-    low(Low + 1, Next, Pending);
-low(Low, _Next, _Pending) ->
+lowest_without_reply(Low, Next, Pending) when Low < Next, not is_map_key(Low, Pending) ->
+    lowest_without_reply(Low + 1, Next, Pending);
+lowest_without_reply(Low, _Next, _Pending) ->
     Low.
 
-evicted(State = #state{pending = Pending, incarnation = Incarnation, round = Round}) ->
-    _ = [deliver(ReplyTo, {error, session_evicted}) || {_Value, ReplyTo} <- maps:values(Pending)],
+%% See "Eviction" in the module documentation.
+restart_after_eviction(State = #state{pending = Pending, incarnation = Incarnation}) ->
+    deliver_to_pending(maps:values(Pending), {error, session_evicted}),
     cancel_resend(State#state{
         pending = #{},
         incarnation = Incarnation + 1,
         next = 1,
         low = 1,
-        round = Round + 1,
+        round = State#state.round + 1,
         round_low = 1,
         sent = 0
     }).
 
-deliver({call, From}, Result) ->
+follow_leader(Leader, State = #state{target = Target, hops = Hops}) when
+    Leader =/= undefined, Leader =/= Target, Hops < ?MAX_HOPS
+->
+    schedule_resend(0, State#state{target = Leader, hops = Hops + 1});
+follow_leader(_Leader, State) ->
+    %% The session process changes to the next server when the retry time
+    %% ends.
+    State.
+
+%% Starts the delay before a new round, after an error reply. See
+%% "Overload".
+start_backoff(State = #state{resend = undefined, errors = Errors, retry_ms = RetryMs}) ->
+    Longest = min(RetryMs, ?BACKOFF_MS bsl min(Errors, 16)),
+    Half = Longest div 2,
+    Delay = Half + rand:uniform(Longest - Half + 1) - 1,
+    schedule_resend(Delay, State#state{errors = Errors + 1});
+start_backoff(State) ->
+    State.
+
+schedule_resend(DelayMs, State = #state{resend = undefined}) ->
+    State#state{resend = erlang:start_timer(DelayMs, self(), resend)};
+schedule_resend(_DelayMs, State) ->
+    State.
+
+cancel_resend(State = #state{resend = undefined}) ->
+    State;
+cancel_resend(State = #state{resend = Resend}) ->
+    _ = erlang:cancel_timer(Resend),
+    State#state{resend = undefined}.
+
+deliver_to_pending([], _Result) ->
+    ok;
+deliver_to_pending([{_Value, ReplyTo} | Rest], Result) ->
+    deliver_result(ReplyTo, Result),
+    deliver_to_pending(Rest, Result).
+
+deliver_result({call, From}, Result) ->
     gen_server:reply(From, Result),
     ok;
-deliver({cast, Pid, Ref}, Result) ->
+deliver_result({cast, Pid, Ref}, Result) ->
     Pid ! {peace_reply, Ref, Result},
     ok.

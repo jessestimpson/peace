@@ -162,48 +162,11 @@
 %%
 %% Sessions are not in the thesis.
 %%
-%% A client that receives no reply (for example after a timeout or after
-%% the leader is lost) cannot know whether its value was decided. If the
-%% client retries, the value can enter the log twice. A value submitted with
-%% a session, `{ClientId, Seq}', is applied at most once, however many times
-%% it is decided.
-%%
-%% The sequence numbers of a client start at 1 and increase by 1. A client
-%% may have several values undecided at the same time. The values of one
-%% client are applied in the order of their sequence numbers.
-%%
-%% Each server records, for each client, the highest sequence number that
-%% the server has applied (`Last'), and the replies to the last
-%% `session_window' values of the client. When a value with sequence number
-%% `Seq' is decided, a server does one of four things:
-%%
-%% <ul>
-%% <li>`Seq' is `Last + 1'. The server applies the value and records the
-%%   reply.</li>
-%% <li>`Seq' is at most `Last' and the server holds the reply to `Seq'. The
-%%   value is a copy of a value that was applied. The server does not apply
-%%   the value. The reply is the recorded reply.</li>
-%% <li>`Seq' is at most `Last' and the server no longer holds the reply. The
-%%   server does not apply the value. The reply is
-%%   `{error, {session_superseded, Last}}'.</li>
-%% <li>`Seq' is above `Last + 1'. A value of the client with a lower
-%%   sequence number is not yet applied. The server does not apply the
-%%   value. The reply is `{error, {session_gap, Last}}'. The client submits
-%%   the values from `Last + 1' again.</li>
-%% </ul>
-%%
-%% The session table is a function of the decided log, as the machine state
-%% is. Therefore every server has the same session table. `session_window'
-%% affects only the replies. A value is applied if and only if `Seq' is
-%% `Last + 1', for every `session_window'.
-%%
-%% A client that has used sequence number `Seq' must not need the reply to
-%% a sequence number at or below `Seq - session_window'. `peace_session' is
-%% a client that follows these rules.
-%%
-%% A server has no record of a client whose session was evicted (see
-%% `max_sessions'). `Last' is then 0. A value of that client with a
-%% sequence number above 1 is answered `{error, {session_gap, 0}}'.
+%% A value that a client submits with a session, `{ClientId, Seq}', is
+%% applied at most once, however many times it is decided. The values of
+%% one client are applied in the order of their sequence numbers. Each
+%% server holds a session table, which is a function of the decided log.
+%% `peace_core_sessions' holds the session table and states the rules.
 %%
 %% == Snapshots ==
 %%
@@ -247,48 +210,15 @@
 %%
 %% Read leases are not in the thesis.
 %%
-%% Read leases are off unless `read_lease_ms' is set. Without read leases, a
-%% linearizable read is ordered by deciding a no-op in the log. With read
-%% leases, a leader may answer a read from its own state. This is correct
-%% because no other server can have become the leader yet. The argument is
-%% as follows:
+%% Read leases are off unless `read_lease_ms' is set. With read leases, a
+%% leader may answer a read from its own state, and an acceptor that
+%% accepts from a leader does not promise any other epoch and does not
+%% campaign for the lease duration after the accept. `peace_core_lease'
+%% holds the lease of a server and states the argument and the assumption
+%% about clocks.
 %%
-%% <ul>
-%% <li>An acceptor that accepts from a leader does not promise any other
-%%   epoch and does not campaign for the lease duration after the
-%%   accept.</li>
-%% <li>A new leader needs promises from a phase-one quorum.</li>
-%% <li>Some servers are still bound by a lease to this leader. While the
-%%   servers that are not bound contain no phase-one quorum, there is no
-%%   other leader, and no value has been decided that this leader does not
-%%   know of.</li>
-%% </ul>
-%%
-%% The set of bound servers does not have to be a majority. It does not have
-%% to be a phase-two quorum either. For example, with `{counting, 4, 2}'
-%% over five servers, the leader and one other server are enough.
-%%
-%% Every propose message carries the clock reading of the leader, and the
-%% accept message returns that reading. The lease is measured as follows:
-%%
-%% <ul>
-%% <li>The leader measures a lease from the time it sent the message.</li>
-%% <li>The acceptor measures a lease from the time it received the
-%%   message.</li>
-%% <li>The leader trusts a lease for one tenth less time than the acceptor
-%%   honours it.</li>
-%% </ul>
-%%
-%% That one tenth is the assumption about clocks: the clocks of the servers
-%% run within ten per cent of each other. The safety of reads depends on
-%% this assumption. Nothing else in this module depends on it.
-%%
-%% A restarted acceptor no longer knows which lease it was bound by.
-%% Therefore it honours a full lease from the moment it starts. A leader
-%% reads from its own state only after every entry that its phase one
-%% recovered has been decided again. Read leases are not in the TLA+ model,
-%% because the model has no time. The margin is tested in `peace_core_tests'
-%% with clocks a tenth apart and with clocks a quarter apart.
+%% A leader reads from its own state only after every entry that its phase
+%% one recovered has been decided again.
 %%
 %% == Proposing to a phase-two quorum ==
 %%
@@ -352,27 +282,13 @@
 %%
 %% Only one change is in progress at a time.
 %%
-%% The configuration in force at a server is the latest configuration entry
-%% in the log of that server, whether that entry is decided or not. If the
-%% log holds no configuration entry, the configuration in force is the
-%% configuration that the server has applied. A leader counts
-%% acknowledgements against the configuration in force and sends messages to
-%% the members of the configuration in force.
-%%
-%% A candidate needs more than the configuration in force. A candidate needs
-%% a phase-one quorum of every configuration that may have been in force for
-%% the indexes that the candidate asks about. Those configurations are:
-%%
-%% <ul>
-%% <li>the configuration that the candidate has applied;</li>
-%% <li>every configuration in the log of the candidate;</li>
-%% <li>every configuration in a configuration entry that a promise
-%%   reports.</li>
-%% </ul>
-%%
-%% Therefore a promise can add a configuration that the candidate needs a
-%% phase-one quorum of. That configuration can name servers that the
-%% candidate has not yet sent a prepare to.
+%% `peace_core_config' holds the configurations that a server knows. It
+%% defines the configuration in force, and the configurations that a
+%% candidate needs a phase-one quorum of. A promise can add a configuration
+%% that the candidate needs a phase-one quorum of. That configuration can
+%% name servers that the candidate has not yet sent a prepare to.
+%% `peace_core_membership' works out the configuration that a request asks
+%% for.
 %%
 %% A server that is started outside the configuration does not start any
 %% action itself. It only replies to the messages that it receives. It
@@ -602,9 +518,11 @@
 %% role, the commit index and the machine state are rebuilt on restart.
 -module(peace_core).
 
--include("peace.hrl").
+-include("peace_core.hrl").
 
 -export([init/2, init/3, handle/2, handle/3, stored_events/2, address/1]).
+%% `peace_core_membership' calls these functions.
+-export([propose/4, follow/2, broadcast/2]).
 -export([
     id/1,
     formed/1,
@@ -622,16 +540,16 @@
     overview/1
 ]).
 
--export_type([core/0, event/0, effect/0, entry/0, value/0, msg/0, session/0, snapshot/0, config/0, simple/0]).
+-export_type([
+    core/0, event/0, effect/0, entry/0, value/0, msg/0, session/0, snapshot/0, config/0, simple/0
+]).
+%% The record in `peace_core.hrl' uses these types.
+-export_type([tag/0, report/0, from/0, kind/0, nonce/0]).
 
 %% The maximum number of entries that one `propose' message from
 %% `broadcast/2' carries, and the maximum number of entries that one
 %% `learned' message carries.
 -define(MAX_BATCH, 64).
-
-%% Whether a server sends no message of the protocol: the server is passive
-%% or its gate is closed. See "A passive server".
--define(SILENT(C), (C#core.passive orelse C#core.gated)).
 
 %% A tag identifies one proposal. A tag is the epoch that first proposed the
 %% value and the index of the value. A leader replies to a waiting client
@@ -641,12 +559,9 @@
 -type tag() :: {peace:epoch(), peace:index()}.
 
 %% The members and the specification of their quorums.
--type simple() :: {[peace:member()], peace_quorum:spec()}.
+-type simple() :: peace_core_config:simple().
 
-%% The configuration of a server that has no configuration. See "Member
-%% identity".
--define(NO_CONFIG, {final, {[], majority}}).
--type config() :: {final, simple()} | {joint, Old :: simple(), New :: simple()}.
+-type config() :: peace_core_config:config().
 
 -type value() ::
     {'$usr', tag(), peace_machine:value()}
@@ -655,31 +570,35 @@
     | {'$noop', tag()}.
 
 %% A session identifies one value of one client. See "Sessions" above.
--type session() :: {ClientId :: term(), Seq :: pos_integer()}.
-
-%% The session table. For each client it holds:
-%%   - the last sequence number applied;
-%%   - the replies of the machine to the last `session_window' values, by
-%%     sequence number;
-%%   - the index of the last value applied. Eviction removes the session
-%%     with the lowest index.
--type sessions() :: #{term() => {window, pos_integer(), #{pos_integer() => term()}, peace:index()}}.
+-type session() :: peace_core_sessions:session().
 
 %% The contents of a snapshot. A snapshot holds everything that is a
 %% function of the decided log.
--type snapshot() :: {peace_machine:state(), sessions(), config()}.
+-type snapshot() :: {peace_machine:state(), peace_core_sessions:table(), config()}.
 
 -type entry() :: {peace:epoch() | learned, value()}.
 
+%% An entry as a promise reports it.
+-type report() :: {peace:index(), peace:epoch() | learned, value()}.
+
 -type from() :: term().
 
--type kind() :: value | silent | {query, fun((peace_machine:state()) -> term())}.
+-type query() :: fun((peace_machine:state()) -> term()).
+
+-type kind() :: value | silent | {query, query()}.
+
+%% What a leader proposes, before the leader gives the proposal a tag.
+-type proposal() ::
+    {usr, peace_machine:value()}
+    | {ses, session(), peace_machine:value()}
+    | {cfg, config()}
+    | noop.
 
 -type msg() ::
     {prepare, peace:epoch(), From :: peace:index()}
-    | {promise, peace:epoch(), [{peace:index(), peace:epoch() | learned, value()}],
-        Snapshot :: non_neg_integer()}
-    | {propose, peace:epoch(), [{peace:index(), value()}], Commit :: peace:index(), Stamp :: integer()}
+    | {promise, peace:epoch(), [report()], Snapshot :: non_neg_integer()}
+    | {propose, peace:epoch(), [{peace:index(), value()}], Commit :: peace:index(),
+        Stamp :: integer()}
     | {accept, peace:epoch(), [peace:index()], Stamp :: integer()}
     | {nack, peace:epoch()}
     | {prevote, peace:epoch()}
@@ -702,7 +621,7 @@
     | heartbeat_timeout
     | {value, from(), peace_machine:value()}
     | {value, from(), peace_machine:value(), session() | undefined}
-    | {query, from(), fun((peace_machine:state()) -> term())}
+    | {query, from(), query()}
     | {reconfigure, from(), simple()}
     | {form, from(), simple()}
     | {form, from(), simple(), {machine_state, peace_machine:state()}}
@@ -721,127 +640,10 @@
     | {timer, election | heartbeat, reset | cancel}
     | {machine, peace_machine:effects()}.
 
--record(core, {
-    id :: peace:member(),
-    %% Durable. The stored identity of this server and the configuration
-    %% that formed its cluster. See `peace_storage:meta()'.
-    meta = #{} :: map(),
-    %% The addresses that this server sends a replace request to while it
-    %% has no configuration. See "Member identity".
-    rejoin = [] :: [peace:server_id()],
-    %% Whether this server is passive. See "A passive server".
-    passive = false :: boolean(),
-    %% Whether the gate of this server is closed. A server whose gate is
-    %% closed behaves as a passive server. See "A passive server".
-    gated = false :: boolean(),
-    %% Leader: `challenges' holds the challenge that was sent to each server
-    %% that asked to replace a member. `verified' holds, for each address,
-    %% the last server that answered its challenge. `nonce' counts the
-    %% challenges of this leader.
-    challenges = #{} :: #{peace:member() => nonce()},
-    verified = #{} :: #{peace:server_id() => peace:member()},
-    nonce = 0 :: non_neg_integer(),
-    %% Whether a leader sends a challenge before it replaces a member. This
-    %% field is false only in tests that show why the challenge is needed.
-    use_challenge = true :: boolean(),
-    %% False only in a test build with the planted bug
-    %% `unsafe_no_config_request'. See "A founder without a configuration".
-    config_request = true :: boolean(),
-    %% Whether a machine state that forms a cluster is the state as of
-    %% index 1. This field is false only in tests that show why the index
-    %% is needed. The state is then the state as of index 0.
-    base_index = true :: boolean(),
-    %% Whether `form/3' validates the quorum system. This field is false
-    %% only in tests that form a cluster with an unsafe quorum system.
-    quorum_check = true :: boolean(),
-    %% `acfg' is the configuration as of the commit index. `cfgs' holds the
-    %% configuration entries in the log above the commit index, keyed by
-    %% index. See "Membership".
-    acfg :: config(),
-    cfgs = #{} :: #{peace:index() => config()},
-    %% Leader: the caller that asked for the configuration change that is
-    %% in progress.
-    reconf :: from() | undefined,
-    use_joint = true :: boolean(),
-    session_order = true :: boolean(),
-    %% Candidate: the servers that it has sent a prepare to.
-    asked = [] :: [peace:member()],
-    machine :: peace_machine:machine(),
-    mstate :: peace_machine:state(),
-    role = follower :: peace:role(),
-    leader :: peace:member() | undefined,
-    %% Durable. The highest epoch promised. This field is TLA+ `promised'.
-    promised = ?NO_EPOCH :: peace:epoch(),
-    %% The highest epoch that this server has seen from any source. The
-    %% next campaign uses an epoch higher than this epoch.
-    seen = ?NO_EPOCH :: peace:epoch(),
-    %% Durable. This field is TLA+ `accepted'.
-    log = #{} :: #{peace:index() => entry()},
-    last = 0 :: non_neg_integer(),
-    %% Every index up to and including this index is decided and applied.
-    commit = 0 :: non_neg_integer(),
-    %% Durable. The log holds no entry at or below this index.
-    snap = 0 :: non_neg_integer(),
-    snapshot_interval :: pos_integer() | infinity,
-    %% The offset of the snapshots of this server. See "Snapshots".
-    snapshot_offset = 0 :: non_neg_integer(),
-    %% The number of undecided values that a leader holds before it refuses
-    %% a value from a client. See `propose/4'.
-    max_pending :: pos_integer() | infinity,
-    sessions = #{} :: sessions(),
-    max_sessions :: pos_integer(),
-    session_window :: pos_integer(),
-    %% Candidate and leader: the epoch that this server is running.
-    epoch :: peace:epoch() | undefined,
-    %% Candidate: `from' is the first index that it asked about. `promises'
-    %% holds the promises received so far.
-    from = 1 :: peace:index(),
-    promises = #{} :: #{peace:member() => list()},
-    %% Follower during a pre-vote: the epoch that it would use, and the
-    %% servers that have answered that they would promise that epoch.
-    prevote :: {peace:epoch(), [peace:member()]} | undefined,
-    %% Leader: the servers that have answered since the election timer last
-    %% fired.
-    heard = [] :: [peace:member()],
-    %% Leader, when proposing to a quorum: `preferred' holds the peers that
-    %% new proposals are sent to. `waiting' holds the indexes that were
-    %% already undecided at the last heartbeat.
-    to_quorum = false :: boolean(),
-    preferred = [] :: [peace:member()],
-    waiting = [] :: [peace:index()],
-    %% Leader: `next' is the next free index. `acks' holds, for each
-    %% undecided index, the servers that have accepted it. `pending' holds,
-    %% for each index, the caller that is waiting for it.
-    next = 1 :: peace:index(),
-    acks = #{} :: #{peace:index() => [peace:member()]},
-    pending = #{} :: #{peace:index() => {tag(), from(), kind()}},
-    %% Whether a leader steps down when it learns a decided value that
-    %% differs from its own proposal. This field is false only in tests
-    %% that show why the step-down is needed.
-    conflict_step_down = true :: boolean(),
-    %% Whether a candidate that is behind the snapshot of an acceptor
-    %% abandons its campaign. This field is false only in tests that show
-    %% why the guard is needed.
-    snapshot_guard = true :: boolean(),
-    %% The clock reading, in milliseconds, at the event being handled.
-    now = 0 :: integer(),
-    lease_ms :: pos_integer() | undefined,
-    %% Acceptor: before this time, this server does not promise another
-    %% epoch and does not campaign.
-    lease_until = 0 :: integer(),
-    lease_fence = true :: boolean(),
-    %% Leader: `echoes' holds, for each peer, the latest clock reading of
-    %% the leader that the peer has returned. `barrier' is the last index
-    %% that the phase one of this leader recovered.
-    echoes = #{} :: #{peace:member() => integer()},
-    barrier = 0 :: non_neg_integer()
-}).
-
--opaque core() :: #core{}.
-
-%% ---------------------------------------------------------------------------
-%% API
-%% ---------------------------------------------------------------------------
+%% The type is not opaque, because `peace_core_membership' and
+%% `peace_core_learner' use the record. Every other module treats the state
+%% as opaque.
+-type core() :: #core{}.
 
 %% @doc Returns the state of a server on start. The state is built from the
 %% configuration of the server and from the data that its storage recovered.
@@ -852,32 +654,27 @@ init(Config, Stored) ->
 
 %% @doc The same as `init/2', with the clock reading. The clock reading
 %% matters only when read leases are on.
+%%
+%% A crash can happen after a snapshot is written and before the entries
+%% that the snapshot covers are removed. No storage backend is required to
+%% have removed those entries, so this function removes them.
+%%
+%% A follower has no waiting callers and performs no machine effects.
+%% Therefore replaying the log produces no effects.
 -spec init(peace:server_config(), peace_storage:stored(), integer()) -> {core(), [effect()]}.
 init(Config = #{id := Address, machine := Machine}, Stored, Now) ->
-    Id = maps:get(member, Config, Address),
     Meta = maps:get(meta, Stored, #{}),
-    Initial =
-        case Meta of
-            #{initial := Simple} -> {final, Simple};
-            _ -> ?NO_CONFIG
-        end,
-    %% A cluster that was formed with a machine state has that state as of
-    %% index 1. See "Formation with a machine state".
     BaseIndex = not ?PLANTED(unsafe_no_base_index, Config),
-    First =
-        case Meta of
-            #{machine_state := Formed} -> {base_index(BaseIndex), {Formed, #{}, Initial}};
-            _ -> {0, {peace_machine:init(Machine), #{}, Initial}}
-        end,
-    {Snap, {MState, Sessions, ACfg}} = maps:get(snapshot, Stored, First),
-    %% A crash can happen after a snapshot is written and before the entries
-    %% that the snapshot covers are removed. No storage backend is required
-    %% to have removed those entries, so they are removed here.
-    Log = maps:filter(fun(I, _) -> I > Snap end, maps:get(entries, Stored, #{})),
+    {SnapshotIndex, {MachineState, Sessions, Applied}} =
+        maps:get(snapshot, Stored, peace_core_membership:first_snapshot(Machine, Meta, BaseIndex)),
+    Entries = maps:get(entries, Stored, #{}),
+    Log = maps:filter(fun(Index, _Entry) -> Index > SnapshotIndex end, Entries),
     Promised = maps:get(promised, Stored, ?NO_EPOCH),
+    Interval = maps:get(snapshot_interval, Config, ?DEFAULT_SNAPSHOT_INTERVAL),
     LeaseMs = maps:get(read_lease_ms, Config, undefined),
-    C0 = #core{
-        id = Id,
+    LeaseFence = not ?PLANTED(unsafe_no_lease_fence, Config),
+    Core0 = #core{
+        id = maps:get(member, Config, Address),
         meta = Meta,
         rejoin = maps:get(rejoin, Config, []),
         passive = maps:get(passive, Config, false) andalso not maps:get(active, Meta, false),
@@ -885,642 +682,780 @@ init(Config = #{id := Address, machine := Machine}, Stored, Now) ->
         config_request = not ?PLANTED(unsafe_no_config_request, Config),
         quorum_check = not ?PLANTED(unsafe_no_quorum_check, Config),
         base_index = BaseIndex,
-        acfg = ACfg,
-        cfgs = maps:filtermap(
-            fun
-                (_I, {_Epoch, {'$cfg', _Tag, Cfg}}) -> {true, Cfg};
-                (_I, _Entry) -> false
-            end,
-            Log
-        ),
+        configs = peace_core_config:new(Applied, Log),
         use_joint = not ?PLANTED(unsafe_no_joint, Config),
         session_order = not ?PLANTED(unsafe_no_session_order, Config),
-        to_quorum = maps:get(propose_to, Config, all) =:= quorum,
+        propose_to_quorum = maps:get(propose_to, Config, all) =:= quorum,
         machine = Machine,
-        mstate = MState,
-        sessions = sessions_in(Sessions),
+        machine_state = MachineState,
+        sessions = peace_core_sessions:from_stored(Sessions),
         max_sessions = maps:get(max_sessions, Config, ?DEFAULT_MAX_SESSIONS),
         session_window = maps:get(session_window, Config, ?DEFAULT_SESSION_WINDOW),
-        snap = Snap,
-        commit = Snap,
-        snapshot_interval = maps:get(snapshot_interval, Config, ?DEFAULT_SNAPSHOT_INTERVAL),
-        snapshot_offset =
-            case {maps:get(snapshot_interval, Config, ?DEFAULT_SNAPSHOT_INTERVAL), Config} of
-                {infinity, _} -> 0;
-                {Interval, #{snapshot_offset := Offset}} -> Offset rem Interval;
-                {Interval, _} -> erlang:phash2(Address, Interval)
-            end,
+        snapshot_index = SnapshotIndex,
+        commit_index = SnapshotIndex,
+        snapshot_interval = Interval,
+        snapshot_offset = snapshot_offset(Interval, Config, Address),
         max_pending = maps:get(max_pending, Config, ?DEFAULT_MAX_PENDING),
         promised = Promised,
         seen = Promised,
         log = Log,
-        last = lists:max([Snap | maps:keys(Log)]),
+        last_index = lists:max([SnapshotIndex | maps:keys(Log)]),
         conflict_step_down = not ?PLANTED(unsafe_no_conflict_step_down, Config),
         snapshot_guard = not ?PLANTED(unsafe_no_snapshot_guard, Config),
         now = Now,
-        lease_ms = LeaseMs,
-        %% This server no longer knows which lease it granted before it
-        %% stopped. The longest time that such a lease can have left is one
-        %% full lease duration.
-        lease_until =
-            case LeaseMs of
-                undefined -> Now;
-                _ -> Now + LeaseMs
-            end,
-        lease_fence = not ?PLANTED(unsafe_no_lease_fence, Config)
+        lease = peace_core_lease:new(LeaseMs, LeaseFence, Now)
     },
-    %% A follower has no waiting callers and performs no machine effects.
-    %% Therefore replaying the log produces no effects.
-    {C1, []} = advance(C0),
-    {C1, enter_effects(C1) ++ [{timer, election, reset}]}.
+    {Core, []} = peace_core_learner:advance(Core0),
+    {Core, enter_effects(Core) ++ [{timer, election, reset}]}.
+
+%% See "Snapshots".
+snapshot_offset(infinity, _Config, _Address) ->
+    0;
+snapshot_offset(Interval, #{snapshot_offset := Offset}, _Address) ->
+    Offset rem Interval;
+snapshot_offset(Interval, _Config, Address) ->
+    erlang:phash2(Address, Interval).
 
 %% @doc The same as `handle/2', with the clock reading in milliseconds. Any
 %% clock that does not go backwards can be used. The clock is compared only
 %% with itself and, through the lease margin, with the rate of the clocks of
 %% other servers.
 -spec handle(event(), integer(), core()) -> {core(), [effect()]}.
-handle(Event, Now, C) ->
-    handle(Event, C#core{now = max(Now, C#core.now)}).
+handle(Event, Now, Core) ->
+    handle(Event, Core#core{now = max(Now, Core#core.now)}).
 
+%% @doc Handles one event. Returns the new state and the effects.
+%%
+%% The snapshot is taken of the state before the event is handled, not of
+%% the state after the event is handled. Every index that the snapshot
+%% covers was written as decided by an earlier event. Therefore no index is
+%% decided and removed in the same write.
 -spec handle(event(), core()) -> {core(), [effect()]}.
-handle(Event, C0) ->
-    %% The snapshot is taken of the state before the event is handled, not
-    %% of the state after the event is handled. Every index that the
-    %% snapshot covers was written as decided by an earlier event. Therefore
-    %% no index is decided and removed in the same write.
-    {C1, Snapshot} = maybe_snapshot(C0),
-    {C2, Effects} = event(Event, C1),
-    {C3, Membership} = membership(C2),
-    {C3, Snapshot ++ Effects ++ Membership}.
+handle(Event, Core0) ->
+    {Compacted, Snapshot} = take_due_snapshot(Core0),
+    {Handled, Effects} = event(Event, Compacted),
+    {Core, Membership} = peace_core_membership:finish_membership_change(Handled),
+    {Core, Snapshot ++ Effects ++ Membership}.
 
-event(election_timeout, C = #core{role = leader}) ->
-    check_quorum(C);
-event(election_timeout, C) ->
-    prevote(C);
-event(force_election, C = #core{role = leader}) ->
-    {C, []};
-event(force_election, C) ->
-    case fenced(C) orelse not electable(C) of
-        true -> {C, []};
-        false -> campaign(C)
-    end;
-event(heartbeat_timeout, C0 = #core{role = leader, acks = Acks, waiting = Waiting}) ->
-    Open = maps:keys(Acks),
-    %% If an index has been undecided for a whole heartbeat interval, the
-    %% undecided entries are sent to every peer.
-    Late = lists:any(fun(I) -> lists:member(I, Waiting) end, Open),
-    {C1, Targets} = targets(C0),
-    Quiet =
-        case Late of
-            true -> [];
-            false -> peers(C1) -- Targets
-        end,
-    {C2, Replace} = replace_verified(C1#core{waiting = Open}),
-    %% The write of the replacement is listed before every message.
-    {Persist, Rest} = lists:partition(fun(Effect) -> element(1, Effect) =:= persist end, Replace),
-    {C2, Persist ++ [{timer, heartbeat, reset} | broadcast(C1, Quiet)] ++ Rest};
-event(heartbeat_timeout, C) ->
-    {C, []};
-event({value, From, Value}, C) ->
-    propose(From, value, {usr, Value}, C);
-event({value, From, Value, undefined}, C) ->
-    propose(From, value, {usr, Value}, C);
-event({value, From, Value, Session = {_ClientId, Seq}}, C) when is_integer(Seq), Seq >= 1 ->
-    propose(From, value, {ses, Session, Value}, C);
-event({query, From, Fun}, C = #core{id = Id, mstate = MState}) ->
-    case holds_lease(C) of
+take_due_snapshot(Core = #core{commit_index = Commit, log = Log}) ->
+    case is_snapshot_due(Core) of
         true ->
-            Result =
-                try
-                    {ok, Fun(MState), address(Id)}
-                catch
-                    Class:Reason -> {error, {query_failed, Class, Reason}}
-                end,
-            {C, [{reply, From, Result}]};
+            Above = maps:filter(fun(Index, _Entry) -> Index > Commit end, Log),
+            Persist = {persist, #{snapshot => {Commit, snapshot_contents(Core)}}},
+            {Core#core{snapshot_index = Commit, log = Above}, [Persist]};
         false ->
-            propose(From, {query, Fun}, noop, C)
-    end;
-event({reconfigure, From, New}, C) ->
-    reconfigure(From, New, C);
-event({form, From, New, {machine_state, MState}}, C) ->
-    form(From, New, {ok, MState}, C);
-%% The gate opens.
-event({gate, true}, C) ->
-    {C#core{gated = false}, []};
-%% The gate closes. A leader or a candidate steps down.
-%% A pre-vote that is in progress ends. Otherwise the answers to the
-%% pre-vote would start a campaign while the gate is closed.
-event({gate, false}, C = #core{role = follower}) ->
-    {C#core{gated = true, prevote = undefined}, []};
-event({gate, false}, C) ->
-    follow(C#core{gated = true, prevote = undefined}, undefined);
-event({activate, From}, C = #core{passive = true, meta = Meta}) ->
-    Meta1 = Meta#{active => true},
-    {C#core{passive = false, meta = Meta1}, [{persist, #{meta => Meta1}}, {reply, From, ok}]};
-event({activate, From}, C) ->
-    {C, [{reply, From, ok}]};
-event({form, From, New}, C) ->
-    form(From, New, C);
-event({replace, From, News}, C) ->
-    replace(From, News, C);
-%% The acceptance of the leader of its own proposals. See "The acceptance of
-%% the leader". The event is ignored if this server is no longer the leader
-%% of `Epoch', because the proposals of that epoch are no longer open.
-event({stored, Epoch, Indexes}, C = #core{role = leader, epoch = Epoch, id = Id, acks = Acks0}) ->
-    Acks = lists:foldl(
-        fun(I, A) ->
-            case A of
-                #{I := Who} -> A#{I := lists:usort([Id | Who])};
-                _ -> A
-            end
-        end,
-        Acks0,
-        Indexes
-    ),
-    settle(Indexes, C#core{acks = Acks});
-event({stored, _Epoch, _Indexes}, C) ->
-    {C, []};
-event({msg, Peer, _Msg}, C = #core{id = Peer}) ->
-    {C, []};
-%% A passive server does not answer a `prepare' or a `prevote', as if the
-%% message were lost. See "A passive server".
-event({msg, _Peer, Msg}, C) when
-    ?SILENT(C) andalso
-        (element(1, Msg) =:= prepare orelse element(1, Msg) =:= prevote orelse element(1, Msg) =:= prevote_ok)
-->
-    {C, []};
-%% A passive server does not accept a proposal and sends no `accept'. It
-%% asks for the decided values that it does not have.
-event({msg, Peer, {propose, _Epoch, _Entries, LeaderCommit, _Stamp}}, C = #core{commit = Commit}) when ?SILENT(C) ->
-    C1 = C#core{leader = Peer},
-    {C1,
-        [{timer, election, reset}] ++
-            [{send, Peer, {catchup, Commit + 1}} || Commit < LeaderCommit] ++
-            config_request(Peer, LeaderCommit, C1)};
-event({msg, Peer, Msg}, C) when element(1, Msg) =:= prepare; element(1, Msg) =:= prevote ->
-    %% A server outside the configuration must not be able to depose the
-    %% leader. A server that was removed and has not learned of its removal
-    %% is the kind of server that sends such a prepare or prevote.
-    %%
-    %% A server that has no configuration answers every server. Such a
-    %% server has promised nothing under its incarnation, and its answer
-    %% counts only for a configuration that names its incarnation. See
-    %% "Member identity".
-    Members = members(C),
-    case Members =:= [] orelse lists:member(Peer, Members) of
-        true -> msg(Msg, Peer, C);
-        false -> {C, []}
-    end;
-event({msg, Peer, Msg}, C) ->
-    msg(Msg, Peer, C).
-
--spec id(core()) -> peace:member().
-id(#core{id = Id}) -> Id.
-
-%% @doc Returns the address of a member. The address is the name and the
-%% node, without the incarnation.
--spec address(peace:member() | undefined) -> peace:server_id() | undefined.
-address({Name, Node, _Incarnation}) -> {Name, Node};
-address(Other) -> Other.
-
-%% @doc Returns whether this server has a configuration.
--spec formed(core()) -> boolean().
-formed(C) -> members(C) =/= [].
-
--spec role(core()) -> peace:role().
-role(#core{role = Role}) -> Role.
-
--spec leader(core()) -> peace:member() | undefined.
-leader(#core{leader = Leader}) -> Leader.
-
-%% @doc Returns every member of the configuration in force. During a
-%% configuration change, this is every member of both configurations.
--spec members(core()) -> [peace:member()].
-members(C) ->
-    lists:usort(lists:append([Members || {Members, _Spec} <- parts(in_force(C))])).
-
-%% @doc The configuration in force.
--spec config(core()) -> config().
-config(C) -> in_force(C).
-
--spec promised(core()) -> peace:epoch().
-promised(#core{promised = Promised}) -> Promised.
-
--spec commit_index(core()) -> non_neg_integer().
-commit_index(#core{commit = Commit}) -> Commit.
-
--spec last_index(core()) -> non_neg_integer().
-last_index(#core{last = Last}) -> Last.
-
--spec machine_state(core()) -> peace_machine:state().
-machine_state(#core{mstate = MState}) -> MState.
-
-%% @doc Returns the log as it should be in storage. The log holds every
-%% entry that this server holds. Each entry has the epoch that it was
-%% accepted in, or `learned'.
--spec log(core()) -> #{peace:index() => entry()}.
-log(#core{log = Log}) -> Log.
-
-%% @doc Returns the index of the snapshot of this server. The server holds
-%% no log entry at or below this index. Returns 0 if the server has no
-%% snapshot.
--spec snapshot_index(core()) -> non_neg_integer().
-snapshot_index(#core{snap = Snap}) -> Snap.
-
-%% @doc Returns every entry that this server knows to be decided and still
-%% holds, whether the entry is applied or not. Each entry is returned as
-%% `{usr, Value}' for a user value, `{cfg, Config}' for a configuration
-%% entry, or `noop'.
--spec learned(core()) -> #{peace:index() => {usr, peace_machine:value()} | {cfg, config()} | noop}.
-learned(#core{log = Log}) ->
-    maps:filtermap(
-        fun
-            (_I, {learned, {'$usr', _Tag, Value}}) -> {true, {usr, Value}};
-            (_I, {learned, {'$ses', _Tag, _Session, Value}}) -> {true, {usr, Value}};
-            (_I, {learned, {'$noop', _Tag}}) -> {true, noop};
-            (_I, {learned, {'$cfg', _Tag, Cfg}}) -> {true, {cfg, Cfg}};
-            (_I, _) -> false
-        end,
-        Log
-    ).
-
--spec overview(core()) -> map().
-overview(C = #core{}) ->
-    #{
-        id => address(C#core.id),
-        member => C#core.id,
-        role => C#core.role,
-        passive => C#core.passive,
-        gated => C#core.gated,
-        leader => address(C#core.leader),
-        members => lists:usort([address(M) || M <- members(C)]),
-        config => in_force(C),
-        promised => C#core.promised,
-        epoch => C#core.epoch,
-        commit_index => C#core.commit,
-        snapshot_index => C#core.snap,
-        propose_to =>
-            case C#core.to_quorum of
-                true -> quorum;
-                false -> all
-            end,
-        preferred => C#core.preferred,
-        sessions => maps:size(C#core.sessions),
-        last_index => C#core.last,
-        undecided => maps:size(C#core.acks),
-        verified => lists:sort(maps:values(C#core.verified)),
-        pending => maps:size(C#core.pending),
-        machine_state => C#core.mstate
-    }.
-
-%% ---------------------------------------------------------------------------
-%% Phase one
-%% ---------------------------------------------------------------------------
-
-%% Whether this server is bound by a lease to the leader that it last
-%% accepted from.
-fenced(#core{lease_ms = undefined}) -> false;
-fenced(#core{lease_fence = false}) -> false;
-fenced(#core{now = Now, lease_until = Until}) -> Now < Until.
-
-%% Whether this leader may answer a read from its own state. See "Read
-%% leases" above.
-holds_lease(#core{role = leader, lease_ms = LeaseMs, commit = Commit, barrier = Barrier} = C) when
-    is_integer(LeaseMs), Commit >= Barrier
-->
-    #core{id = Id, now = Now, echoes = Echoes} = C,
-    Trust = LeaseMs - max(1, LeaseMs div 10),
-    Bound = [Peer || {Peer, Stamp} <- maps:to_list(Echoes), Now < Stamp + Trust],
-    %% During a configuration change, the check is made for each
-    %% configuration, because a rival candidate may know of only one of
-    %% the two configurations.
-    lists:all(
-        fun({Members, Spec}) ->
-            not peace_quorum:is_phase_one_quorum(Spec, Members, Members -- [Id | Bound])
-        end,
-        parts(in_force(C))
-    );
-holds_lease(_C) ->
-    false.
-
-%% The pre-vote is not in the TLA+ model. The model lets any server campaign
-%% at any time.
-prevote(C = #core{}) ->
-    case fenced(C) orelse not electable(C) of
-        true -> {C, [{timer, election, reset}] ++ rejoin(C)};
-        false -> prevote1(C)
+            {Core, []}
     end.
 
-%% A server campaigns only if it is a member and it has applied a
-%% configuration. A candidate needs a phase-one quorum of the configuration
-%% that it has applied. A server that has applied no configuration does not
-%% know which configuration was in force for the first index.
-%% A passive server does not campaign.
-electable(C = #core{acfg = ACfg}) ->
-    not ?SILENT(C) andalso is_member(C) andalso ACfg =/= ?NO_CONFIG.
+%% A snapshot is due when the commit index has passed an index that is
+%% `Offset' above a multiple of `Interval' since the last snapshot.
+%% `Interval' is added so that the dividend is not negative.
+is_snapshot_due(#core{snapshot_interval = infinity}) ->
+    false;
+is_snapshot_due(Core) ->
+    #core{
+        commit_index = Commit,
+        snapshot_index = SnapshotIndex,
+        snapshot_interval = Interval,
+        snapshot_offset = Offset
+    } = Core,
+    (Commit + Interval - Offset) div Interval > (SnapshotIndex + Interval - Offset) div Interval.
 
-%% A server that has no configuration and that was started with `rejoin'
-%% asks to replace the member that has its address. See "Member identity".
-rejoin(C = #core{rejoin = Rejoin, commit = 0}) when Rejoin =/= [] ->
-    case members(C) of
-        [] -> [{send, {any, Address}, replace_request} || Address <- Rejoin];
-        _ -> []
-    end;
-rejoin(_C) ->
-    [].
+event(election_timeout, Core) ->
+    election_timeout(Core);
+event(force_election, Core) ->
+    force_election(Core);
+event(heartbeat_timeout, Core) ->
+    heartbeat_timeout(Core);
+event({value, From, Value}, Core) ->
+    propose(From, value, {usr, Value}, Core);
+event({value, From, Value, Session}, Core) ->
+    session_value(From, Value, Session, Core);
+event({query, From, Query}, Core) ->
+    query(From, Query, Core);
+event({reconfigure, From, Asked}, Core) ->
+    peace_core_membership:reconfigure(From, Asked, Core);
+event({form, From, Asked}, Core) ->
+    peace_core_membership:form(From, Asked, none, Core);
+event({form, From, Asked, {machine_state, MachineState}}, Core) ->
+    peace_core_membership:form(From, Asked, {ok, MachineState}, Core);
+event({gate, Open}, Core) ->
+    gate(Open, Core);
+event({activate, From}, Core) ->
+    activate(From, Core);
+event({replace, From, News}, Core) ->
+    peace_core_membership:replace(From, News, Core);
+event({stored, Epoch, Indexes}, Core) ->
+    stored(Epoch, Indexes, Core);
+event({msg, Peer, Msg}, Core) ->
+    received(Msg, Peer, Core).
 
-prevote1(C0 = #core{id = Id, promised = Promised, seen = Seen}) ->
-    {Round, _} = max(Promised, Seen),
-    Epoch = {Round + 1, Id},
-    Peers = peers(C0),
-    case q1([Id], C0) of
-        true ->
-            %% This server alone is a phase-one quorum, so there is no peer
-            %% to ask.
-            campaign(C0);
-        false ->
-            %% This server has timed out, so it has no leader. `leader' is
-            %% cleared, so that this server answers accordingly when another
-            %% server sends it a prevote.
-            {C1, Enter} = become(follower, C0#core{
-                leader = undefined, epoch = undefined, promises = #{}, prevote = {Epoch, []}
-            }),
-            {C1, Enter ++ [{timer, election, reset}] ++ [{send, Peer, {prevote, Epoch}} || Peer <- Peers]}
-    end.
+election_timeout(Core = #core{role = leader}) ->
+    check_quorum(Core);
+election_timeout(Core) ->
+    prevote(Core).
 
 %% A leader cannot decide any value when no phase-two quorum answers it. In
 %% that case the leader steps down, so that waiting clients receive an error
-%% and do not wait until they time out.
-check_quorum(C = #core{id = Id, heard = Heard}) ->
-    case q2([Id | Heard], C) of
+%% and do not wait until they time out. Otherwise the preferred peers are
+%% picked again from the peers that answered.
+check_quorum(Core0 = #core{id = Id, heard = Heard}) ->
+    case is_phase_two_quorum([Id | Heard], Core0) of
         true ->
-            %% The preferred peers are picked again from the peers that
-            %% answered.
-            C1 = prefer(C),
-            {C1#core{heard = []}, [{timer, election, reset}]};
+            Core = prefer(Core0),
+            {Core#core{heard = []}, [{timer, election, reset}]};
         false ->
-            follow(C, undefined)
+            follow(Core0, undefined)
     end.
 
-%% Returns the peers that a new proposal is sent to. By default these are
-%% all peers. With `propose_to => quorum' these are the preferred peers. The
-%% preferred peers are picked again if the configuration has changed so that
-%% they are no longer all peers, or no longer form a phase-two quorum with
-%% this server.
-targets(C = #core{to_quorum = false}) ->
-    {C, peers(C)};
-targets(C = #core{id = Id, preferred = Preferred}) ->
-    Peers = peers(C),
-    case Preferred -- Peers =:= [] andalso q2([Id | Preferred], C) of
+%% The pre-vote is not in the TLA+ model. The model lets any server campaign
+%% at any time.
+prevote(Core) ->
+    case may_campaign(Core) of
         true ->
-            {C, Preferred};
+            start_prevote(Core);
         false ->
-            C1 = prefer(C),
-            {C1, C1#core.preferred}
+            {Core, [{timer, election, reset}] ++ peace_core_membership:rejoin(Core)}
     end.
 
-%% Picks the smallest set of peers that forms a phase-two quorum together
-%% with this server. Peers that have answered recently are tried first. The
-%% function tries every set of each size in turn. A greedy choice is not
-%% enough, because a quorum system that is not a count, such as a grid, has
-%% quorums that a greedy choice does not find. With more than twelve peers
-%% there are too many sets to try. In that case any quorum is accepted: the
-%% function starts with all peers and removes peers one at a time for as
-%% long as the remaining peers still form a quorum.
-prefer(C = #core{to_quorum = false}) ->
-    C;
-prefer(C = #core{id = Id, heard = Heard}) ->
-    Peers = peers(C),
-    Order = [P || P <- Peers, lists:member(P, Heard)] ++ [P || P <- Peers, not lists:member(P, Heard)],
-    Enough = fun(Set) -> q2([Id | Set], C) end,
-    Decided =
-        case length(Order) =< 12 of
-            true -> smallest(0, Order, Enough);
-            false -> prune(lists:reverse(Order), Order, Enough)
-        end,
-    C#core{preferred = lists:sort(Decided)}.
-
-%% If no set of peers forms a quorum, the result is all peers. The index
-%% stays undecided whichever peers are picked.
-smallest(Size, Order, _Enough) when Size > length(Order) ->
-    Order;
-smallest(Size, Order, Enough) ->
-    case choose(Size, Order, [], Enough) of
-        {ok, Set} -> Set;
-        none -> smallest(Size + 1, Order, Enough)
+%% A server that alone is a phase-one quorum has no peer to ask.
+start_prevote(Core = #core{id = Id}) ->
+    case is_phase_one_quorum([Id], Core) of
+        true ->
+            campaign(Core);
+        false ->
+            ask_for_prevotes(Core)
     end.
 
-choose(0, _Rest, Acc, Enough) ->
-    case Enough(Acc) of
-        true -> {ok, Acc};
-        false -> none
+%% This server has timed out, so it has no leader. `leader' is cleared, so
+%% that this server answers accordingly when another server sends it a
+%% prevote.
+ask_for_prevotes(Core0) ->
+    Epoch = next_epoch(Core0),
+    {Core, Enter} = become(follower, Core0#core{
+        leader = undefined, epoch = undefined, promises = #{}, prevote = {Epoch, []}
+    }),
+    Prevotes = [{send, Peer, {prevote, Epoch}} || Peer <- peers(Core)],
+    {Core, Enter ++ [{timer, election, reset}] ++ Prevotes}.
+
+force_election(Core = #core{role = leader}) ->
+    {Core, []};
+force_election(Core) ->
+    case may_campaign(Core) of
+        true ->
+            campaign(Core);
+        false ->
+            {Core, []}
+    end.
+
+heartbeat_timeout(Core0 = #core{role = leader, acks = Acks}) ->
+    Open = maps:keys(Acks),
+    {Core, Targets} = targets(Core0),
+    Quiet = quiet_peers(Open, Targets, Core),
+    Heartbeat = [{timer, heartbeat, reset} | broadcast(Core, Quiet)],
+    replace_verified_at_heartbeat(Heartbeat, Core#core{waiting = Open});
+heartbeat_timeout(Core) ->
+    {Core, []}.
+
+%% Returns the peers that receive no entries with this heartbeat. If an
+%% index has been undecided for a whole heartbeat interval, the undecided
+%% entries are sent to every peer.
+quiet_peers(Open, Targets, Core = #core{waiting = Waiting}) ->
+    case has_waiting_index(Open, Waiting) of
+        true ->
+            [];
+        false ->
+            peers(Core) -- Targets
+    end.
+
+has_waiting_index([], _Waiting) ->
+    false;
+has_waiting_index([Index | Rest], Waiting) ->
+    lists:member(Index, Waiting) orelse has_waiting_index(Rest, Waiting).
+
+%% A leader replaces the members whose replacements have answered a
+%% challenge. The leader does this on the heartbeat, so that the servers
+%% that answer within one heartbeat interval are replaced by one change. The
+%% write of the replacement is listed before every message.
+replace_verified_at_heartbeat(Heartbeat, Core0) ->
+    {Core, Replace} = peace_core_membership:replace_verified(Core0),
+    {Persist, Rest} = lists:partition(fun is_persist/1, Replace),
+    {Core, Persist ++ Heartbeat ++ Rest}.
+
+is_persist({persist, _Batch}) ->
+    true;
+is_persist(_Effect) ->
+    false.
+
+session_value(From, Value, undefined, Core) ->
+    propose(From, value, {usr, Value}, Core);
+session_value(From, Value, Session = {_ClientId, Seq}, Core) when is_integer(Seq), Seq >= 1 ->
+    propose(From, value, {ses, Session, Value}, Core).
+
+query(From, Query, Core) ->
+    case holds_lease(Core) of
+        true ->
+            {Core, [{reply, From, peace_core_learner:run_query(Query, Core)}]};
+        false ->
+            propose(From, {query, Query}, noop, Core)
+    end.
+
+%% Whether this leader may answer a read from its own state. See "Read
+%% leases".
+holds_lease(Core = #core{role = leader, commit_index = Commit, barrier = Barrier}) when
+    Commit >= Barrier
+->
+    #core{id = Id, now = Now, lease = Lease, configs = Configs} = Core,
+    case peace_core_lease:bound_peers(Now, Lease) of
+        {ok, Bound} ->
+            not peace_core_config:has_phase_one_quorum_without([Id | Bound], Configs);
+        off ->
+            false
     end;
-choose(_Size, [], _Acc, _Enough) ->
-    none;
-choose(Size, [Peer | Rest], Acc, Enough) ->
-    case choose(Size - 1, Rest, [Peer | Acc], Enough) of
-        {ok, Set} -> {ok, Set};
-        none -> choose(Size, Rest, Acc, Enough)
+holds_lease(_Core) ->
+    false.
+
+%% The gate closes. A leader or a candidate steps down. A pre-vote that is
+%% in progress ends. Otherwise the answers to the pre-vote would start a
+%% campaign while the gate is closed.
+gate(true, Core) ->
+    {Core#core{gated = false}, []};
+gate(false, Core = #core{role = follower}) ->
+    {Core#core{gated = true, prevote = undefined}, []};
+gate(false, Core) ->
+    follow(Core#core{gated = true, prevote = undefined}, undefined).
+
+activate(From, Core = #core{passive = true, meta = Meta}) ->
+    Active = Meta#{active => true},
+    Effects = [{persist, #{meta => Active}}, {reply, From, ok}],
+    {Core#core{passive = false, meta = Active}, Effects};
+activate(From, Core) ->
+    {Core, [{reply, From, ok}]}.
+
+%% The acceptance of the leader of its own proposals. See "The acceptance of
+%% the leader". The event is ignored if this server is no longer the leader
+%% of `Epoch', because the proposals of that epoch are no longer open.
+stored(Epoch, Indexes, Core = #core{role = leader, epoch = Mine, id = Id, acks = Acks}) when
+    Epoch =:= Mine
+->
+    decide(Indexes, Core#core{acks = acknowledge(Indexes, Id, Acks)});
+stored(_Epoch, _Indexes, Core) ->
+    {Core, []}.
+
+received(_Msg, Peer, Core = #core{id = Id}) when Peer =:= Id ->
+    {Core, []};
+received(Msg, Peer, Core) ->
+    case is_silent(Core) of
+        true ->
+            received_while_silent(Msg, Peer, Core);
+        false ->
+            message(Msg, Peer, Core)
     end.
 
-prune([], Kept, _Enough) ->
-    Kept;
-prune([Peer | Rest], Kept, Enough) ->
-    case Enough(Kept -- [Peer]) of
-        true -> prune(Rest, Kept -- [Peer], Enough);
-        false -> prune(Rest, Kept, Enough)
+%% A passive server does not answer a `prepare' or a `prevote', as if the
+%% message were lost. See "A passive server". A passive server does not
+%% accept a proposal and sends no `accept'. It asks for the decided values
+%% that it does not have.
+received_while_silent({prepare, _Epoch, _From}, _Peer, Core) ->
+    {Core, []};
+received_while_silent({prevote, _Epoch}, _Peer, Core) ->
+    {Core, []};
+received_while_silent({prevote_ok, _Epoch}, _Peer, Core) ->
+    {Core, []};
+received_while_silent({propose, _Epoch, _Entries, LeaderCommit, _Stamp}, Peer, Core0) ->
+    Core = Core0#core{leader = Peer},
+    Effects =
+        [{timer, election, reset}] ++
+            catchup_request(Peer, LeaderCommit, Core) ++
+            peace_core_membership:ask_for_config(Peer, LeaderCommit, Core),
+    {Core, Effects};
+received_while_silent(Msg, Peer, Core) ->
+    message(Msg, Peer, Core).
+
+message(Msg = {prepare, _Epoch, _From}, Peer, Core) ->
+    election_request(Msg, Peer, Core);
+message(Msg = {prevote, _Epoch}, Peer, Core) ->
+    election_request(Msg, Peer, Core);
+message({promise, Epoch, Entries, SnapshotIndex}, Peer, Core) ->
+    promise(Epoch, Entries, SnapshotIndex, Peer, Core);
+message({nack, Epoch}, _Peer, Core) ->
+    nack(Epoch, Core);
+message({prevote_ok, Epoch}, Peer, Core) ->
+    prevote_ok(Epoch, Peer, Core);
+message(Proposal = {propose, _Epoch, _Entries, _LeaderCommit, _Stamp}, Peer, Core) ->
+    proposal(Proposal, Peer, Core);
+message({accept, Epoch, Indexes, Stamp}, Peer, Core) ->
+    accept(Epoch, Indexes, Stamp, Peer, Core);
+message(replace_request, Peer, Core) ->
+    peace_core_membership:replace_request(Peer, Core);
+message({challenge, Nonce}, Peer, Core) ->
+    challenged(Nonce, Peer, Core);
+message({challenge_ok, Nonce}, Peer, Core) ->
+    peace_core_membership:challenge_ok(Nonce, Peer, Core);
+message(config_request, Peer, Core) ->
+    peace_core_membership:config_request(Peer, Core);
+message({config, Index, Config}, _Peer, Core) ->
+    peace_core_membership:founding_config(Index, Config, Core);
+message({catchup, From}, Peer, Core) ->
+    catchup(From, Peer, Core);
+message({install, Index, Snapshot}, _Peer, Core) ->
+    install(Index, Snapshot, Core);
+message({learned, Entries}, Peer, Core) ->
+    learn(Entries, Peer, Core).
+
+%% A server outside the configuration must not be able to depose the leader.
+%% A server that was removed and has not learned of its removal is the kind
+%% of server that sends such a prepare or prevote.
+%%
+%% A server that has no configuration answers every server. Such a server
+%% has promised nothing under its incarnation, and its answer counts only
+%% for a configuration that names its incarnation. See "Member identity".
+election_request(Msg, Peer, Core) ->
+    Members = members(Core),
+    case Members =:= [] orelse lists:member(Peer, Members) of
+        true ->
+            election_request_of_member(Msg, Peer, Core);
+        false ->
+            {Core, []}
+    end.
+
+election_request_of_member({prepare, Epoch, From}, Peer, Core) ->
+    prepare(Epoch, From, Peer, Core);
+election_request_of_member({prevote, Epoch}, Peer, Core) ->
+    prevote_request(Epoch, Peer, Core).
+
+%% TLA+ Promise.
+%%
+%% An acceptor that is bound by a lease sends no reply, as if the message
+%% were lost. A refusal would give the candidate no information that it
+%% could use before the lease expires.
+prepare(Epoch, From, Peer, Core = #core{promised = Promised}) when Epoch > Promised ->
+    case fenced(Core) of
+        true ->
+            {Core, []};
+        false ->
+            make_promise(Epoch, From, Peer, Core)
+    end;
+prepare(Epoch, _From, Peer, Core = #core{promised = Promised}) when Epoch < Promised ->
+    {Core, [{send, Peer, {nack, Promised}}]};
+prepare(_Epoch, _From, _Peer, Core) ->
+    {Core, []}.
+
+make_promise(Epoch, From, Peer, Core0 = #core{seen = Seen}) ->
+    {Core, Follow} = follow(Core0#core{promised = Epoch, seen = max(Epoch, Seen)}, undefined),
+    Promise = {promise, Epoch, entries_from(From, Core#core.log), Core#core.snapshot_index},
+    {Core, [{persist, #{promised => Epoch}}] ++ Follow ++ [{send, Peer, Promise}]}.
+
+%% A prevote asks whether this server would promise `Epoch'. This server
+%% answers yes only if it could promise `Epoch' and it has no leader.
+prevote_request(Epoch, Peer, Core = #core{promised = Promised, leader = undefined}) when
+    Epoch > Promised, Core#core.role =/= leader
+->
+    case fenced(Core) of
+        true ->
+            {Core, []};
+        false ->
+            {Core, [{send, Peer, {prevote_ok, Epoch}}]}
+    end;
+prevote_request(Epoch, Peer, Core = #core{promised = Promised}) when Epoch < Promised ->
+    {Core, [{send, Peer, {nack, Promised}}]};
+prevote_request(_Epoch, _Peer, Core) ->
+    {Core, []}.
+
+%% The first clause: the acceptor has removed indexes that this candidate
+%% asked about, so the promise contains nothing about those indexes. Those
+%% indexes are decided. The candidate can learn their values only by
+%% catching up. The candidate must not lead until it has caught up.
+promise(Epoch, _Entries, SnapshotIndex, Peer, Core0 = #core{role = candidate, epoch = Mine}) when
+    Epoch =:= Mine, SnapshotIndex >= Core0#core.first_asked, Core0#core.snapshot_guard
+->
+    {Core, Follow} = follow(Core0, undefined),
+    {Core, Follow ++ [{send, Peer, {catchup, Core#core.commit_index + 1}}]};
+promise(Epoch, Entries, _SnapshotIndex, Peer, Core = #core{role = candidate, epoch = Mine}) when
+    Epoch =:= Mine
+->
+    Promises = Core#core.promises,
+    lead_with_quorum(Core#core{promises = Promises#{Peer => Entries}}, []);
+promise(_Epoch, _Entries, _SnapshotIndex, _Peer, Core) ->
+    {Core, []}.
+
+%% Another server has promised an epoch higher than the epoch that this
+%% server is running, so the epoch of this server cannot win. This server
+%% records the higher epoch, so that its next campaign uses an epoch above
+%% it.
+nack(Epoch, Core = #core{role = Role, epoch = Mine, seen = Seen}) when
+    Role =/= follower, Epoch > Mine
+->
+    follow(Core#core{seen = max(Epoch, Seen)}, undefined);
+nack(Epoch, Core = #core{seen = Seen}) ->
+    {Core#core{seen = max(Epoch, Seen)}, []}.
+
+prevote_ok(Epoch, Peer, Core = #core{prevote = {Asked, Granted0}, id = Id}) when Epoch =:= Asked ->
+    Granted = lists:usort([Peer | Granted0]),
+    case is_phase_one_quorum([Id | Granted], Core) of
+        true ->
+            campaign_after_prevote(Core);
+        false ->
+            {Core#core{prevote = {Epoch, Granted}}, []}
+    end;
+prevote_ok(_Epoch, _Peer, Core) ->
+    {Core, []}.
+
+campaign_after_prevote(Core) ->
+    case fenced(Core) of
+        true ->
+            {Core#core{prevote = undefined}, []};
+        false ->
+            campaign(Core)
     end.
 
 %% TLA+ Prepare, together with the Promise of the candidate itself. The
 %% candidate promises its own epoch.
-campaign(C0 = #core{id = Id, promised = Promised, seen = Seen, commit = Commit}) ->
-    %% The prepare is sent to every server in any configuration that this
-    %% server knows of. Promises may name more servers.
-    Peers = lists:usort(lists:append([M || {M, _} <- bar(C0)])) -- [Id],
-    {Round, _} = max(Promised, Seen),
-    Epoch = {Round + 1, Id},
-    {C1, Enter} = become(candidate, C0#core{leader = undefined}),
-    C2 = C1#core{
+%%
+%% The prepare is sent to every server in any configuration that this server
+%% knows of. Promises may name more servers.
+campaign(Core0 = #core{id = Id, commit_index = Commit}) ->
+    Peers = peace_core_config:members_of_each(bar(Core0)) -- [Id],
+    Epoch = next_epoch(Core0),
+    {Core, Enter} = become(candidate, Core0#core{
+        leader = undefined,
         promised = Epoch,
         seen = Epoch,
         epoch = Epoch,
-        from = Commit + 1,
+        first_asked = Commit + 1,
         promises = #{},
         prevote = undefined,
         asked = Peers
-    },
-    Effects =
-        [{persist, #{promised => Epoch}}] ++
-            Enter ++
-            [{timer, election, reset}] ++
-            [{send, Peer, {prepare, Epoch, Commit + 1}} || Peer <- Peers],
-    maybe_lead(C2, Effects).
+    }),
+    Prepares = [{send, Peer, {prepare, Epoch, Commit + 1}} || Peer <- Peers],
+    Effects = [{persist, #{promised => Epoch}}] ++ Enter ++ [{timer, election, reset}] ++ Prepares,
+    lead_with_quorum(Core, Effects).
 
 %% TLA+ Elected. The candidate needs a phase-one quorum of every
 %% configuration that `bar/1' returns.
-maybe_lead(C = #core{role = candidate, id = Id, promises = Promises, epoch = Epoch, from = From}, Effects) ->
-    Bar = bar(C),
-    Promised = [Id | maps:keys(Promises)],
-    case lists:all(fun({Members, Spec}) -> peace_quorum:is_phase_one_quorum(Spec, Members, Promised) end, Bar) of
+lead_with_quorum(Core = #core{role = candidate, id = Id, promises = Promises}, Effects) ->
+    Bar = bar(Core),
+    case peace_core_config:is_phase_one_quorum_of_each([Id | maps:keys(Promises)], Bar) of
         true ->
-            {C1, Lead} = lead(C),
-            {C1, Effects ++ Lead};
+            lead(Core, Effects);
         false ->
-            %% A promise may have named servers that have not been sent a
-            %% prepare yet.
-            New = (lists:usort(lists:append([M || {M, _} <- Bar])) -- [Id]) -- C#core.asked,
-            {C#core{asked = C#core.asked ++ New}, Effects ++ [{send, Peer, {prepare, Epoch, From}} || Peer <- New]}
+            prepare_named_servers(Bar, Core, Effects)
     end.
 
-%% TLA+ Bar. Returns every configuration that may have been in force for the
-%% indexes that this server asks about:
-%%   - the configuration that this server has applied;
-%%   - every configuration in the log of this server;
-%%   - if this server is a candidate, every configuration that the promises
-%%     report.
-bar(C = #core{acfg = ACfg, cfgs = Cfgs, promises = Promises, from = From}) ->
-    Reported =
-        case C#core.role of
-            candidate ->
-                [Cfg || Entries <- maps:values(Promises), {I, _Epoch, {'$cfg', _Tag, Cfg}} <- Entries, I >= From];
-            _ ->
-                []
-        end,
-    lists:usort(lists:append([parts(Cfg) || Cfg <- [ACfg | maps:values(Cfgs)] ++ Reported])).
+%% A promise may have named servers that have not been sent a prepare yet.
+prepare_named_servers(Bar, Core, Effects) ->
+    #core{id = Id, epoch = Epoch, first_asked = From, asked = Asked} = Core,
+    New = (peace_core_config:members_of_each(Bar) -- [Id]) -- Asked,
+    Prepares = [{send, Peer, {prepare, Epoch, From}} || Peer <- New],
+    {Core#core{asked = Asked ++ New}, Effects ++ Prepares}.
 
-parts({final, Simple}) -> [Simple];
-parts({joint, Old, New}) -> [Old, New].
+%% TLA+ Bar. See `peace_core_config:candidate_configs/2'.
+bar(Core = #core{configs = Configs}) ->
+    peace_core_config:candidate_configs(reported_configs(Core), Configs).
 
-%% Returns the configuration in force. This is the latest configuration
-%% entry above the commit index. If there is no such entry, it is the
-%% configuration that has been applied.
-in_force(#core{acfg = ACfg, cfgs = Cfgs}) when map_size(Cfgs) =:= 0 ->
-    ACfg;
-in_force(#core{cfgs = Cfgs}) ->
-    maps:get(lists:max(maps:keys(Cfgs)), Cfgs).
-
-peers(C = #core{id = Id}) ->
-    members(C) -- [Id].
-
-is_member(C = #core{id = Id}) ->
-    lists:member(Id, members(C)).
-
-%% During a configuration change, the set must contain a quorum of each
-%% configuration.
-q1(Set, C) ->
-    lists:all(fun({Members, Spec}) -> peace_quorum:is_phase_one_quorum(Spec, Members, Set) end, parts(in_force(C))).
-
-q2(Set, C) ->
-    lists:all(fun({Members, Spec}) -> peace_quorum:is_phase_two_quorum(Spec, Members, Set) end, parts(in_force(C))).
-
-%% Updates `cfgs' to match the entries that are written to the log.
-note(Entries, C = #core{cfgs = Cfgs0}) ->
-    Cfgs = lists:foldl(
-        fun
-            ({I, {_Epoch, {'$cfg', _Tag, Cfg}}}, Acc) -> Acc#{I => Cfg};
-            ({I, _Entry}, Acc) -> maps:remove(I, Acc)
-        end,
-        Cfgs0,
-        Entries
-    ),
-    C#core{cfgs = Cfgs}.
-
-%% Returns the `stored' events for a storage write that has returned. The
-%% write of a server contains a proposal of that server exactly when the
-%% epoch of the entry names the server.
--spec stored_events(peace:member(), peace_storage:batch()) -> [event()].
-stored_events(Id, Batch) ->
-    ByEpoch = lists:foldl(
-        fun
-            ({I, {Epoch = {_Round, Owner}, _Value}}, Acc) when Owner =:= Id ->
-                maps:update_with(Epoch, fun(Is) -> [I | Is] end, [I], Acc);
-            (_Entry, Acc) ->
-                Acc
-        end,
-        #{},
-        maps:get(entries, Batch, [])
-    ),
-    [{stored, Epoch, lists:reverse(Is)} || {Epoch, Is} <- lists:sort(maps:to_list(ByEpoch))].
+%% The configurations in the configuration entries that the promises report
+%% to a candidate.
+reported_configs(#core{role = candidate, promises = Promises, first_asked = From}) ->
+    Reports = lists:append(maps:values(Promises)),
+    [Config || {Index, _Epoch, {'$cfg', _Tag, Config}} <- Reports, Index >= From];
+reported_configs(_Core) ->
+    [].
 
 %% TLA+ Propose for every index that a promise mentioned, and CatchUp for
 %% the indexes that were reported as decided.
-lead(C0 = #core{id = Id, epoch = Epoch, from = From0, promises = Promises, log = Log0}) ->
-    %% The entries of the candidate itself are read now, not at the time
-    %% the candidate sent the prepare. The candidate may have learned
-    %% decided indexes since that time. The candidate must not overwrite a
-    %% decided index with an older report. The indexes that the candidate
-    %% has applied since it sent the prepare need no proposal. Those indexes
-    %% may already be covered by a snapshot.
-    From = max(From0, C0#core.commit + 1),
-    Reports = [R || R = {I, _, _} <- lists:append([entries_from(From, Log0) | maps:values(Promises)]), I >= From],
-    Best = lists:foldl(fun best/2, #{}, Reports),
-    Max = lists:max([From - 1, C0#core.last | maps:keys(Best)]),
-    {Log, Acks, Changed} = lists:foldl(
-        fun(I, {L, A, Ch}) ->
-            case maps:get(I, Best, none) of
-                {learned, Value} ->
-                    Entry = {learned, Value},
-                    case L of
-                        #{I := Entry} -> {L, A, Ch};
-                        _ -> {L#{I => Entry}, A, [{I, Entry} | Ch]}
-                    end;
-                {_Epoch, Value} ->
-                    Entry = {Epoch, Value},
-                    {L#{I => Entry}, A#{I => []}, [{I, Entry} | Ch]};
-                none ->
-                    Entry = {Epoch, {'$noop', {Epoch, I}}},
-                    {L#{I => Entry}, A#{I => []}, [{I, Entry} | Ch]}
-            end
-        end,
-        {Log0, #{}, []},
-        lists:seq(From, Max)
-    ),
-    {C1, Enter} = become(leader, (note(Changed, C0))#core{
+lead(Core0 = #core{id = Id, epoch = Epoch, log = Log}, Effects) ->
+    From = first_recovered_index(Core0),
+    Best = keep_best(reports_from(From, Core0), From, #{}),
+    Last = lists:max([From - 1, Core0#core.last_index | maps:keys(Best)]),
+    {Recovered, Acks, Changed} = recover(lists:seq(From, Last), Best, Epoch, {Log, #{}, []}),
+    {Elected, Enter} = become(leader, (entries_written(Changed, Core0))#core{
         leader = Id,
-        log = Log,
-        last = Max,
-        next = Max + 1,
+        log = Recovered,
+        last_index = Last,
+        next_index = Last + 1,
         acks = Acks,
         promises = #{},
         pending = #{},
         heard = [],
         preferred = [],
         waiting = [],
-        echoes = #{},
-        barrier = Max
+        lease = peace_core_lease:forget_echoes(Core0#core.lease),
+        barrier = Last
     }),
-    {C2, Settled} = settle(C1),
+    {Core, Decided} = decide(Elected),
+    Timers = [{timer, election, reset}, {timer, heartbeat, reset}],
+    Lead = persist_entries(lists:reverse(Changed)) ++ Enter ++ Decided ++ Timers,
+    {Core, Effects ++ Lead ++ broadcast(Core, [])}.
+
+%% The entries of the candidate itself are read now, not at the time the
+%% candidate sent the prepare. The candidate may have learned decided
+%% indexes since that time. The candidate must not overwrite a decided index
+%% with an older report. The indexes that the candidate has applied since it
+%% sent the prepare need no proposal. Those indexes may already be covered
+%% by a snapshot.
+first_recovered_index(#core{first_asked = FirstAsked, commit_index = Commit}) ->
+    max(FirstAsked, Commit + 1).
+
+reports_from(From, #core{log = Log, promises = Promises}) ->
+    lists:append([entries_from(From, Log) | maps:values(Promises)]).
+
+%% Keeps, for each index from `From', the report with the highest epoch.
+%% `learned' ranks above every epoch.
+keep_best([], _From, Best) ->
+    Best;
+keep_best([{Index, Epoch, Value} | Rest], From, Best) when Index >= From ->
+    case outranks(Epoch, maps:get(Index, Best, none)) of
+        true ->
+            keep_best(Rest, From, Best#{Index => {Epoch, Value}});
+        false ->
+            keep_best(Rest, From, Best)
+    end;
+keep_best([_Report | Rest], From, Best) ->
+    keep_best(Rest, From, Best).
+
+outranks(_Epoch, none) ->
+    true;
+outranks(Epoch, {Held, _Value}) ->
+    rank(Epoch) > rank(Held).
+
+rank(learned) ->
+    {1, learned};
+rank(Epoch) ->
+    {0, Epoch}.
+
+%% Writes to the log the entry of the new leader at each index. Returns the
+%% log, the acknowledgements of the undecided indexes, and the entries that
+%% changed, with the highest index first.
+recover([], _Best, _Epoch, Recovered) ->
+    Recovered;
+recover([Index | Rest], Best, Epoch, Recovered) ->
+    Report = maps:get(Index, Best, none),
+    recover(Rest, Best, Epoch, recover_index(Index, Report, Epoch, Recovered)).
+
+%% An index that was reported as decided keeps its value. The leader
+%% proposes again the value that was reported at an undecided index. The
+%% leader proposes a no-op at an index that no server reported.
+recover_index(Index, {learned, Value}, _Epoch, {Log, Acks, Changed}) ->
+    Entry = {learned, Value},
+    case maps:get(Index, Log, none) =:= Entry of
+        true ->
+            {Log, Acks, Changed};
+        false ->
+            {Log#{Index => Entry}, Acks, [{Index, Entry} | Changed]}
+    end;
+recover_index(Index, {_Accepted, Value}, Epoch, Recovered) ->
+    propose_again(Index, {Epoch, Value}, Recovered);
+recover_index(Index, none, Epoch, Recovered) ->
+    propose_again(Index, {Epoch, {'$noop', {Epoch, Index}}}, Recovered).
+
+propose_again(Index, Entry, {Log, Acks, Changed}) ->
+    {Log#{Index => Entry}, Acks#{Index => []}, [{Index, Entry} | Changed]}.
+
+%% TLA+ Accept, followed by FollowerCommit for the indexes that the commit
+%% index covers.
+%%
+%% The accept is sent even when there was nothing to accept. The leader uses
+%% the accept to know that this server still receives its messages.
+proposal({propose, Epoch = {_Round, Owner}, Entries, LeaderCommit, Stamp}, Peer, Core0) when
+    Epoch >= Core0#core.promised, Owner =:= Peer
+->
+    {Follower, Follow} = follow_leader(Peer, Core0),
+    {Accepted, Written} = accept_entries(Epoch, Entries, LeaderCommit, Follower),
+    {Core, Applied} = peace_core_learner:advance(Accepted),
+    Accept = {send, Peer, {accept, Epoch, [Index || {Index, _Value} <- Entries], Stamp}},
     Effects =
-        [{persist, #{entries => lists:reverse(Changed)}} || Changed =/= []] ++
-            Enter ++
-            Settled ++
-            [{timer, election, reset}, {timer, heartbeat, reset}] ++
-            broadcast(C2, []),
-    {C2, Effects}.
+        persist_accepted(Epoch, Core0#core.promised, Written) ++
+            Follow ++
+            Applied ++
+            [Accept] ++
+            catchup_request(Peer, LeaderCommit, Core) ++
+            peace_core_membership:ask_for_config(Peer, LeaderCommit, Core),
+    {Core, Effects};
+proposal(_Proposal, Peer, Core = #core{promised = Promised}) ->
+    {Core, [{send, Peer, {nack, Promised}}]}.
 
-%% Keeps, for each index, the report with the highest epoch. `learned' ranks
-%% above every epoch.
-best({I, Epoch, Value}, Acc) ->
-    case Acc of
-        #{I := {Held, _}} ->
-            case rank(Epoch) > rank(Held) of
-                true -> Acc#{I := {Epoch, Value}};
-                false -> Acc
-            end;
+follow_leader(Peer, Core = #core{role = follower, leader = Leader}) when Leader =:= Peer ->
+    {Core, [{timer, election, reset}]};
+follow_leader(Peer, Core) ->
+    follow(Core, Peer).
+
+%% Stores the entries of a proposal and marks as decided the entries that
+%% the commit index of the leader covers. Returns the entries that changed
+%% in the log.
+accept_entries(Epoch, Entries, LeaderCommit, Core) ->
+    #core{log = Log, commit_index = Commit, seen = Seen, now = Now, lease = Lease} = Core,
+    Stored = acceptable_entries(Epoch, Entries, Core),
+    WithStored = maps:merge(Log, maps:from_list(Stored)),
+    {Marked, Decided} = mark(Commit + 1, LeaderCommit, Epoch, WithStored, []),
+    Accepted = (entries_written(Stored, Core))#core{
+        promised = Epoch,
+        seen = max(Epoch, Seen),
+        lease = peace_core_lease:bind(Now, Lease),
+        log = Marked,
+        last_index = lists:max([Core#core.last_index | [Index || {Index, _Entry} <- Stored]])
+    },
+    {Accepted, lists:sort(maps:to_list(maps:from_list(Stored ++ Decided)))}.
+
+%% A decided entry is never replaced. It is still acknowledged, because a
+%% leader that has not learned that the index is decided needs the
+%% acknowledgement. No entry is stored at an index that the snapshot covers.
+%% Such an index is also decided. It has no entry in the log only because
+%% the snapshot removed the entry.
+acceptable_entries(Epoch, Entries, #core{log = Log, snapshot_index = SnapshotIndex}) ->
+    [
+        {Index, {Epoch, Value}}
+     || {Index, Value} <- Entries, Index > SnapshotIndex, not is_learned(Index, Log)
+    ].
+
+%% TLA+ FollowerCommit. Starting from the first uncommitted index, this
+%% function marks as decided every entry that the commit index of the leader
+%% covers and that is from the epoch of the leader. The function stops at
+%% the first index whose entry is not decided and is not from the epoch of
+%% the leader.
+mark(Index, LeaderCommit, Epoch, Log, Marked) when Index =< LeaderCommit ->
+    case maps:get(Index, Log, none) of
+        {learned, _Value} ->
+            mark(Index + 1, LeaderCommit, Epoch, Log, Marked);
+        {Accepted, Value} when Accepted =:= Epoch ->
+            Entry = {learned, Value},
+            mark(Index + 1, LeaderCommit, Epoch, Log#{Index := Entry}, [{Index, Entry} | Marked]);
         _ ->
-            Acc#{I => {Epoch, Value}}
-    end.
+            {Log, lists:reverse(Marked)}
+    end;
+mark(_Index, _LeaderCommit, _Epoch, Log, Marked) ->
+    {Log, lists:reverse(Marked)}.
 
-rank(learned) -> {1, learned};
-rank(Epoch) -> {0, Epoch}.
+%% The promised epoch is written only when it has changed.
+persist_accepted(Epoch, Promised, []) when Epoch > Promised ->
+    [{persist, #{promised => Epoch}}];
+persist_accepted(Epoch, Promised, Written) when Epoch > Promised ->
+    [{persist, #{promised => Epoch, entries => Written}}];
+persist_accepted(_Epoch, _Promised, []) ->
+    [];
+persist_accepted(_Epoch, _Promised, Written) ->
+    [{persist, #{entries => Written}}].
 
-entries_from(From, Log) ->
-    lists:sort([{I, Epoch, Value} || {I, {Epoch, Value}} <- maps:to_list(Log), I >= From]).
+accept(Epoch, Indexes, Stamp, Peer, Core = #core{role = leader, epoch = Mine}) when
+    Epoch =:= Mine
+->
+    #core{acks = Acks, heard = Heard, lease = Lease} = Core,
+    decide(Indexes, Core#core{
+        acks = acknowledge(Indexes, Peer, Acks),
+        heard = lists:usort([Peer | Heard]),
+        lease = peace_core_lease:echoed(Peer, Stamp, Lease)
+    });
+accept(_Epoch, _Indexes, _Stamp, _Peer, Core) ->
+    {Core, []}.
 
-%% ---------------------------------------------------------------------------
-%% Phase two
-%% ---------------------------------------------------------------------------
+%% `peace_server' gives this server a message only if the message names the
+%% incarnation of this server. The answer therefore shows that this
+%% incarnation runs now.
+challenged(Nonce, Peer, Core) ->
+    {Core, [{send, Peer, {challenge_ok, Nonce}}]}.
 
+%% The first clause: the entries have been removed. The state that the
+%% entries produced is still held. The state as of the commit index serves
+%% as well as the state as of the snapshot.
+catchup(From, Peer, Core = #core{commit_index = Commit, snapshot_index = SnapshotIndex}) when
+    From >= 1, From =< SnapshotIndex
+->
+    {Core, [{send, Peer, {install, Commit, snapshot_contents(Core)}}]};
+catchup(From, Peer, Core = #core{commit_index = Commit, log = Log}) when
+    From >= 1, From =< Commit
+->
+    To = min(Commit, From + ?MAX_BATCH - 1),
+    Entries = [{Index, value(Index, Log)} || Index <- lists:seq(From, To)],
+    {Core, [{send, Peer, {learned, Entries}}]};
+catchup(_From, _Peer, Core) ->
+    {Core, []}.
+
+%% TLA+ CatchUp.
+install(Index, _Snapshot, Core = #core{commit_index = Commit}) when Index =< Commit ->
+    {Core, []};
+install(Index, Snapshot = {MachineState, Sessions, Config}, Core0) ->
+    {Follower, Follow} = step_down_for_install(Core0),
+    #core{log = Log, last_index = Last, configs = Configs} = Follower,
+    Installed = Follower#core{
+        machine_state = MachineState,
+        sessions = Sessions,
+        configs = peace_core_config:install(Index, Config, Configs),
+        commit_index = Index,
+        snapshot_index = Index,
+        log = maps:filter(fun(LogIndex, _Entry) -> LogIndex > Index end, Log),
+        last_index = max(Last, Index)
+    },
+    {Core, Applied} = peace_core_learner:advance(Installed),
+    {Core, [{persist, #{snapshot => {Index, Snapshot}}}] ++ Follow ++ Applied}.
+
+%% A leader cannot tell whether its own proposals below the index of the
+%% snapshot are the values that were decided at those indexes. By the
+%% argument at `step_down_on_conflict/2', this leader has been deposed.
+step_down_for_install(Core = #core{role = leader}) ->
+    follow(Core, undefined);
+step_down_for_install(Core) ->
+    {Core, []}.
+
+%% TLA+ CatchUp.
+learn(Entries, Peer, Core0 = #core{log = Log, snapshot_index = SnapshotIndex}) ->
+    New = [
+        {Index, {learned, Value}}
+     || {Index, Value} <- Entries, Index > SnapshotIndex, not is_learned(Index, Log)
+    ],
+    {Follower, Follow} = step_down_on_conflict(New, Core0),
+    Indexes = [Index || {Index, _Entry} <- New],
+    Learned = (entries_written(New, Follower))#core{
+        log = maps:merge(Log, maps:from_list(New)),
+        last_index = lists:max([Follower#core.last_index | Indexes]),
+        acks = maps:without(Indexes, Follower#core.acks)
+    },
+    {Core, Applied} = peace_core_learner:advance(Learned),
+    More = next_batch_request(Entries, New, Peer, Core),
+    {Core, persist_entries(New) ++ Follow ++ Applied ++ More}.
+
+%% TLA+ Conflict. A leader should learn no value from a `learned' message
+%% that the leader did not propose itself, for two reasons:
+%%   - Every undecided index that the leader knows of holds a proposal of
+%%     the leader.
+%%   - A lower epoch cannot have decided an index beyond those indexes
+%%     without the phase-one quorum of the leader having reported it.
+%% Therefore a later epoch decided the index in both of these cases:
+%%   - The index is decided with a value that differs from the proposal of
+%%     the leader.
+%%   - The index is decided and the leader has not proposed at it.
+%% The commit index of the leader must not come to cover such an index
+%% while followers still read the commit index as "the proposal of the
+%% leader was decided". The leader also must not go on to propose at such
+%% an index. The leader steps down.
+step_down_on_conflict(New, Core = #core{role = leader, conflict_step_down = true}) ->
+    case has_conflict(New, Core) of
+        true ->
+            follow(Core, undefined);
+        false ->
+            {Core, []}
+    end;
+step_down_on_conflict(_New, Core) ->
+    {Core, []}.
+
+has_conflict([], _Core) ->
+    false;
+has_conflict([{Index, {learned, Value}} | Rest], Core = #core{log = Log, epoch = Epoch}) ->
+    maps:get(Index, Log, none) =/= {Epoch, Value} orelse has_conflict(Rest, Core).
+
+%% A full batch means that the peer probably holds more decided entries.
+%% This server asks for the next batch now and does not wait for the next
+%% heartbeat. The request is sent only if the batch contained an entry that
+%% this server did not hold, so that a repeated batch does not produce a
+%% repeated request.
+next_batch_request(Entries, New, Peer, #core{commit_index = Commit}) when
+    length(Entries) >= ?MAX_BATCH, New =/= []
+->
+    [{send, Peer, {catchup, Commit + 1}}];
+next_batch_request(_Entries, _New, _Peer, _Core) ->
+    [].
+
+%% @doc Proposes at the next index. `peace_core_membership' also calls this
+%% function, to propose a configuration entry.
+%%
 %% TLA+ Propose for a new index, together with the Accept of the leader
 %% itself. The leader holds the entry in its log from this point. The
 %% leader counts its own acceptance only after the `stored' event.
@@ -1528,819 +1463,403 @@ entries_from(From, Log) ->
 %% A leader that holds `max_pending' undecided values does not propose a
 %% value from a client. It answers `{error, overloaded}'. The limit bounds
 %% the memory that undecided values use and the time that a value waits.
-propose(From, Kind, What, C = #core{role = leader}) ->
-    case overloaded(What, C) of
-        true -> {C, [{reply, From, {error, overloaded}}]};
-        false -> propose1(From, Kind, What, C)
+-spec propose(from(), kind(), proposal(), core()) -> {core(), [effect()]}.
+propose(From, Kind, Proposal, Core = #core{role = leader}) ->
+    case is_overloaded(Proposal, Core) of
+        true ->
+            {Core, [{reply, From, {error, overloaded}}]};
+        false ->
+            propose_at_next_index(From, Kind, Proposal, Core)
     end;
-propose(From, _Kind, _What, C = #core{leader = Leader}) ->
-    {C, [{reply, From, {error, {not_leader, address(Leader)}}}]}.
-
-propose1(
-    From,
-    Kind,
-    What,
-    C0 = #core{
-        role = leader,
-        epoch = Epoch,
-        next = I,
-        log = Log,
-        acks = Acks,
-        pending = Pending
-    }
-) ->
-    Tag = {Epoch, I},
-    Value =
-        case What of
-            {usr, User} -> {'$usr', Tag, User};
-            {ses, Session, User} -> {'$ses', Tag, Session, User};
-            {cfg, Cfg} -> {'$cfg', Tag, Cfg};
-            noop -> {'$noop', Tag}
-        end,
-    Entry = {Epoch, Value},
-    C1 = (note([{I, Entry}], C0))#core{
-        log = Log#{I => Entry},
-        last = I,
-        next = I + 1,
-        acks = Acks#{I => []},
-        pending = Pending#{I => {Tag, From, Kind}}
-    },
-    %% A configuration entry changes the configuration in force, and with it
-    %% the phase-two quorums of every open index. Any other entry can make
-    %% only its own index decided.
-    {C2, Settled} =
-        case What of
-            {cfg, _} -> settle(C1);
-            _ -> settle([I], C1)
-        end,
-    %% The targets are taken from the configuration that is in force with
-    %% this entry in the log. Therefore a joint entry is sent to the servers
-    %% that it adds.
-    {C3, Targets} = targets(C2),
-    Effects =
-        [{persist, #{entries => [{I, Entry}]}}] ++
-            Settled ++
-            [{send, Peer, {propose, Epoch, [{I, Value}], C3#core.commit, C3#core.now}} || Peer <- Targets],
-    {C3, Effects}.
+propose(From, _Kind, _Proposal, Core = #core{leader = Leader}) ->
+    {Core, [{reply, From, {error, {not_leader, address(Leader)}}}]}.
 
 %% Whether a leader refuses a proposal because it holds `max_pending'
 %% undecided values. Only a value or a query from a client is refused. A
 %% configuration entry is proposed by the leader itself during a membership
 %% change and is never refused.
-overloaded({cfg, _}, _C) -> false;
-overloaded(_What, #core{max_pending = infinity}) -> false;
-overloaded(_What, #core{acks = Acks, max_pending = Max}) -> map_size(Acks) >= Max.
+is_overloaded({cfg, _Config}, _Core) ->
+    false;
+is_overloaded(_Proposal, #core{max_pending = infinity}) ->
+    false;
+is_overloaded(_Proposal, #core{acks = Acks, max_pending = Max}) ->
+    map_size(Acks) >= Max.
 
-%% The heartbeat of the leader. The leader sends the commit index to each
+propose_at_next_index(From, Kind, Proposal, Core = #core{epoch = Epoch, next_index = Index}) ->
+    #core{log = Log, acks = Acks, pending = Pending} = Core,
+    Tag = {Epoch, Index},
+    Value = tagged_value(Proposal, Tag),
+    Entry = {Epoch, Value},
+    Proposed = (entries_written([{Index, Entry}], Core))#core{
+        log = Log#{Index => Entry},
+        last_index = Index,
+        next_index = Index + 1,
+        acks = Acks#{Index => []},
+        pending = Pending#{Index => {Tag, From, Kind}}
+    },
+    send_proposal(Index, Value, Proposal, [{persist, #{entries => [{Index, Entry}]}}], Proposed).
+
+tagged_value({usr, Value}, Tag) ->
+    {'$usr', Tag, Value};
+tagged_value({ses, Session, Value}, Tag) ->
+    {'$ses', Tag, Session, Value};
+tagged_value({cfg, Config}, Tag) ->
+    {'$cfg', Tag, Config};
+tagged_value(noop, Tag) ->
+    {'$noop', Tag}.
+
+%% The targets are taken from the configuration that is in force with this
+%% entry in the log. Therefore a joint entry is sent to the servers that it
+%% adds.
+send_proposal(Index, Value, Proposal, Persist, Core0) ->
+    {Decided, DecideEffects} = decide_after_proposal(Proposal, Index, Core0),
+    {Core, Targets} = targets(Decided),
+    #core{epoch = Epoch, commit_index = Commit, now = Now} = Core,
+    Proposals = [{send, Peer, {propose, Epoch, [{Index, Value}], Commit, Now}} || Peer <- Targets],
+    {Core, Persist ++ DecideEffects ++ Proposals}.
+
+%% A configuration entry changes the configuration in force, and with it the
+%% phase-two quorums of every open index. Any other entry can make only its
+%% own index decided.
+decide_after_proposal({cfg, _Config}, _Index, Core) ->
+    decide(Core);
+decide_after_proposal(_Proposal, Index, Core) ->
+    decide([Index], Core).
+
+%% Returns the peers that a new proposal is sent to. By default these are
+%% all peers. With `propose_to => quorum' these are the preferred peers. The
+%% preferred peers are picked again if the configuration has changed so that
+%% they are no longer all peers, or no longer form a phase-two quorum with
+%% this server.
+targets(Core = #core{propose_to_quorum = false}) ->
+    {Core, peers(Core)};
+targets(Core0 = #core{id = Id, preferred = Preferred}) ->
+    case Preferred -- peers(Core0) =:= [] andalso is_phase_two_quorum([Id | Preferred], Core0) of
+        true ->
+            {Core0, Preferred};
+        false ->
+            Core = prefer(Core0),
+            {Core, Core#core.preferred}
+    end.
+
+%% Picks the preferred peers again. Peers that have answered recently are
+%% tried first. See `peace_core_config:smallest_phase_two_set/3'.
+prefer(Core = #core{propose_to_quorum = false}) ->
+    Core;
+prefer(Core = #core{id = Id, heard = Heard, configs = Configs}) ->
+    {Answering, Others} = lists:partition(fun(Peer) -> lists:member(Peer, Heard) end, peers(Core)),
+    Smallest = peace_core_config:smallest_phase_two_set(Id, Answering ++ Others, Configs),
+    Core#core{preferred = lists:sort(Smallest)}.
+
+%% @doc The heartbeat of the leader. The leader sends the commit index to each
 %% peer. To each peer that is not in `Quiet', the leader also sends the
 %% undecided entries that the peer has not acknowledged.
-broadcast(C = #core{epoch = Epoch, commit = Commit, acks = Acks, log = Log, now = Now}, Quiet) ->
-    Peers = peers(C),
+-spec broadcast(core(), [peace:member()]) -> [effect()].
+broadcast(Core = #core{epoch = Epoch, commit_index = Commit, acks = Acks, now = Now}, Quiet) ->
     Open = lists:sort(maps:to_list(Acks)),
     [
-        {send, Peer,
-            {propose, Epoch,
-                case lists:member(Peer, Quiet) of
-                    true ->
-                        [];
-                    false ->
-                        lists:sublist(
-                            [{I, value(I, Log)} || {I, Who} <- Open, not lists:member(Peer, Who)],
-                            ?MAX_BATCH
-                        )
-                end,
-                Commit, Now}}
-     || Peer <- Peers
+        {send, Peer, {propose, Epoch, unacknowledged(Peer, Open, Quiet, Core), Commit, Now}}
+     || Peer <- peers(Core)
     ].
+
+unacknowledged(Peer, Open, Quiet, #core{log = Log}) ->
+    case lists:member(Peer, Quiet) of
+        true ->
+            [];
+        false ->
+            Entries = [
+                {Index, value(Index, Log)}
+             || {Index, Accepted} <- Open, not lists:member(Peer, Accepted)
+            ],
+            lists:sublist(Entries, ?MAX_BATCH)
+    end.
+
+%% Records that `Member' has accepted the indexes that are still undecided.
+acknowledge([], _Member, Acks) ->
+    Acks;
+acknowledge([Index | Rest], Member, Acks) ->
+    case Acks of
+        #{Index := Accepted} ->
+            acknowledge(Rest, Member, Acks#{Index := lists:usort([Member | Accepted])});
+        _ ->
+            acknowledge(Rest, Member, Acks)
+    end.
 
 %% TLA+ LeaderLearn. Every index that a phase-two quorum has accepted is
 %% decided.
-settle(C = #core{role = leader, acks = Acks}) ->
-    settle(maps:keys(Acks), C).
+decide(Core = #core{role = leader, acks = Acks}) ->
+    decide(maps:keys(Acks), Core).
 
-%% The same as `settle/1', for the given indexes only. The caller passes the
+%% The same as `decide/1', for the given indexes only. The caller passes the
 %% indexes whose acknowledgements have changed. The cost of an event then
 %% does not grow with the number of open indexes.
-settle(Indexes, C = #core{role = leader, acks = Acks, log = Log}) ->
-    %% The quorum is checked against the configuration in force now. It
-    %% does not matter which configuration was in force when the index was
-    %% proposed. See formal/Reconfig.tla, `LeaderLearn'.
-    Decided = [I || I <- lists:usort(Indexes), is_map_key(I, Acks), q2(maps:get(I, Acks), C)],
-    case Decided of
+%%
+%% The quorum is checked against the configuration in force now. It does not
+%% matter which configuration was in force when the index was proposed. See
+%% formal/Reconfig.tla, `LeaderLearn'.
+decide(Indexes, Core0 = #core{role = leader, acks = Acks, log = Log}) ->
+    case [Index || Index <- lists:usort(Indexes), is_accepted_by_quorum(Index, Core0)] of
         [] ->
-            {C, []};
-        _ ->
-            Entries = [{I, {learned, value(I, Log)}} || I <- Decided],
-            {C1, Applied} = advance(C#core{
+            {Core0, []};
+        Decided ->
+            Entries = [{Index, {learned, value(Index, Log)}} || Index <- Decided],
+            {Core, Applied} = peace_core_learner:advance(Core0#core{
                 log = maps:merge(Log, maps:from_list(Entries)),
                 acks = maps:without(Decided, Acks)
             }),
-            {C1, [{persist, #{entries => Entries}} | Applied]}
+            {Core, [{persist, #{entries => Entries}} | Applied]}
     end.
 
-%% ---------------------------------------------------------------------------
-%% Messages
-%% ---------------------------------------------------------------------------
+is_accepted_by_quorum(Index, Core = #core{acks = Acks}) ->
+    is_map_key(Index, Acks) andalso is_phase_two_quorum(maps:get(Index, Acks), Core).
 
-%% TLA+ Promise.
-msg({prepare, Epoch, From}, Peer, C0 = #core{promised = Promised}) when Epoch > Promised ->
-    case fenced(C0) of
-        %% This server sends no reply, as if the message were lost. A
-        %% refusal would give the candidate no information that it could
-        %% use before the lease expires.
-        true -> {C0, []};
-        false -> promise(Epoch, From, Peer, C0)
-    end;
-msg({prepare, Epoch, _From}, Peer, C = #core{promised = Promised}) when Epoch < Promised ->
-    {C, [{send, Peer, {nack, Promised}}]};
-msg({prepare, _Epoch, _From}, _Peer, C) ->
-    {C, []};
-msg(Msg, Peer, C) ->
-    msg1(Msg, Peer, C).
-
-promise(Epoch, From, Peer, C0) ->
-    {C1, Follow} = follow(C0#core{promised = Epoch, seen = max(Epoch, C0#core.seen)}, undefined),
-    Promise = {promise, Epoch, entries_from(From, C1#core.log), C1#core.snap},
-    {C1, [{persist, #{promised => Epoch}}] ++ Follow ++ [{send, Peer, Promise}]}.
-
-%% The acceptor has removed indexes that this candidate asked about, so the
-%% promise contains nothing about those indexes. Those indexes are decided.
-%% The candidate can learn their values only by catching up. The candidate
-%% must not lead until it has caught up.
-msg1({promise, Epoch, _Entries, Snap}, Peer, C0 = #core{role = candidate, epoch = Epoch, from = From}) when
-    Snap >= From, C0#core.snapshot_guard
-->
-    {C1, Follow} = follow(C0, undefined),
-    {C1, Follow ++ [{send, Peer, {catchup, C1#core.commit + 1}}]};
-msg1({promise, Epoch, Entries, _Snap}, Peer, C = #core{role = candidate, epoch = Epoch}) ->
-    maybe_lead(C#core{promises = (C#core.promises)#{Peer => Entries}}, []);
-msg1({promise, _Epoch, _Entries, _Snap}, _Peer, C) ->
-    {C, []};
-%% Another server has promised an epoch higher than the epoch that this
-%% server is running, so the epoch of this server cannot win. This server
-%% records the higher epoch, so that its next campaign uses an epoch above
-%% it.
-msg1({nack, Epoch}, _Peer, C = #core{role = Role, epoch = Mine}) when
-    Role =/= follower, Epoch > Mine
-->
-    follow(C#core{seen = max(Epoch, C#core.seen)}, undefined);
-msg1({nack, Epoch}, _Peer, C) ->
-    {C#core{seen = max(Epoch, C#core.seen)}, []};
-%% A prevote asks whether this server would promise `Epoch'. This server
-%% answers yes only if it could promise `Epoch' and it has no leader.
-msg1({prevote, Epoch}, Peer, C = #core{promised = Promised, leader = undefined, role = Role}) when
-    Epoch > Promised, Role =/= leader
-->
-    case fenced(C) of
-        true -> {C, []};
-        false -> {C, [{send, Peer, {prevote_ok, Epoch}}]}
-    end;
-msg1({prevote, Epoch}, Peer, C = #core{promised = Promised}) when Epoch < Promised ->
-    {C, [{send, Peer, {nack, Promised}}]};
-msg1({prevote, _Epoch}, _Peer, C) ->
-    {C, []};
-msg1({prevote_ok, Epoch}, Peer, C = #core{prevote = {Epoch, Granted0}, id = Id}) ->
-    Granted = lists:usort([Peer | Granted0]),
-    case q1([Id | Granted], C) of
-        true ->
-            case fenced(C) of
-                true -> {C#core{prevote = undefined}, []};
-                false -> campaign(C)
-            end;
-        false ->
-            {C#core{prevote = {Epoch, Granted}}, []}
-    end;
-msg1({prevote_ok, _Epoch}, _Peer, C) ->
-    {C, []};
-%% TLA+ Accept, followed by FollowerCommit for the indexes that the commit
-%% index covers.
-msg1({propose, Epoch = {_, Peer}, Entries, LeaderCommit, Stamp}, Peer, C0 = #core{promised = Promised}) when
-    Epoch >= Promised
-->
-    {C1, Follow} =
-        case C0 of
-            #core{role = follower, leader = Peer} -> {C0, [{timer, election, reset}]};
-            _ -> follow(C0, Peer)
-        end,
-    Log0 = C1#core.log,
-    %% A decided entry is never replaced. It is still acknowledged, because
-    %% a leader that has not learned that the index is decided needs the
-    %% acknowledgement. No entry is stored at an index that the snapshot
-    %% covers. Such an index is also decided. It has no entry in the log
-    %% only because the snapshot removed the entry.
-    Stored = [
-        {I, {Epoch, Value}}
-     || {I, Value} <- Entries, I > C1#core.snap, not is_learned(I, Log0)
-    ],
-    Log1 = maps:merge(Log0, maps:from_list(Stored)),
-    {Log2, Marked} = mark(C1#core.commit + 1, LeaderCommit, Epoch, Log1, []),
-    C2 = (note(Stored, C1))#core{
-        promised = Epoch,
-        seen = max(Epoch, C1#core.seen),
-        %% The lease runs from now, by the clock of this server. This is
-        %% later than the time that the leader counts from, which is the
-        %% time the leader sent the message.
-        lease_until =
-            case C1#core.lease_ms of
-                undefined -> C1#core.lease_until;
-                LeaseMs -> max(C1#core.lease_until, C1#core.now + LeaseMs)
-            end,
-        log = Log2,
-        last = lists:max([C1#core.last | [I || {I, _} <- Stored]])
-    },
-    {C3, Applied} = advance(C2),
-    Batch0 = #{promised => Epoch, entries => lists:sort(maps:to_list(maps:from_list(Stored ++ Marked)))},
-    Batch1 =
-        case Epoch > Promised of
-            true -> Batch0;
-            false -> maps:remove(promised, Batch0)
-        end,
-    Batch =
-        case Batch1 of
-            #{entries := []} -> maps:remove(entries, Batch1);
-            _ -> Batch1
-        end,
-    Effects =
-        [{persist, Batch} || map_size(Batch) > 0] ++
-            Follow ++
-            Applied ++
-            %% The accept is sent even when there was nothing to accept. The
-            %% leader uses the accept to know that this server still
-            %% receives its messages.
-            [{send, Peer, {accept, Epoch, [I || {I, _} <- Entries], Stamp}}] ++
-            %% The catchup is sent when the leader has decided indexes that
-            %% this server cannot mark as decided from its own log. The
-            %% entries at those indexes are missing, or they are from an
-            %% older epoch.
-            [{send, Peer, {catchup, C3#core.commit + 1}} || C3#core.commit < LeaderCommit] ++
-            config_request(Peer, LeaderCommit, C3),
-    {C3, Effects};
-msg1({propose, _Epoch, _Entries, _Commit, _Stamp}, Peer, C = #core{promised = Promised}) ->
-    {C, [{send, Peer, {nack, Promised}}]};
-msg1({accept, Epoch, Indexes, Stamp}, Peer, C = #core{role = leader, epoch = Epoch, acks = Acks0}) ->
-    Acks = lists:foldl(
-        fun(I, A) ->
-            case A of
-                #{I := Who} -> A#{I := lists:usort([Peer | Who])};
-                _ -> A
-            end
-        end,
-        Acks0,
-        Indexes
-    ),
-    Echoes = maps:update_with(Peer, fun(Old) -> max(Old, Stamp) end, Stamp, C#core.echoes),
-    settle(Indexes, C#core{acks = Acks, heard = lists:usort([Peer | C#core.heard]), echoes = Echoes});
-msg1({accept, _Epoch, _Indexes, _Stamp}, _Peer, C) ->
-    {C, []};
-%% A server asks to replace the member that has its address. The leader
-%% sends a challenge to the incarnation that asked. See "Member identity".
-msg1(replace_request, Peer, C = #core{role = leader, epoch = Epoch, challenges = Challenges}) ->
-    case replaceable(Peer, C) of
-        false ->
-            {C, []};
-        true when not C#core.use_challenge ->
-            {C#core{verified = (C#core.verified)#{address(Peer) => Peer}}, []};
-        true ->
-            case Challenges of
-                #{Peer := Nonce} ->
-                    %% The server asked again, so the challenge or its answer
-                    %% was probably lost.
-                    {C, [{send, Peer, {challenge, Nonce}}]};
-                _ ->
-                    N = C#core.nonce + 1,
-                    Nonce = {Epoch, N},
-                    {C#core{nonce = N, challenges = Challenges#{Peer => Nonce}}, [{send, Peer, {challenge, Nonce}}]}
-            end
-    end;
-msg1(replace_request, _Peer, C) ->
-    {C, []};
-%% `peace_server' gives this server a message only if the message names the
-%% incarnation of this server. The answer therefore shows that this
-%% incarnation runs now.
-msg1({challenge, Nonce}, Peer, C) ->
-    {C, [{send, Peer, {challenge_ok, Nonce}}]};
-msg1({challenge_ok, Nonce}, Peer, C = #core{role = leader, challenges = Challenges, verified = Verified}) ->
-    case Challenges of
-        #{Peer := Nonce} ->
-            {C#core{challenges = maps:remove(Peer, Challenges), verified = Verified#{address(Peer) => Peer}}, []};
-        _ ->
-            {C, []}
-    end;
-msg1({challenge_ok, _Nonce}, _Peer, C) ->
-    {C, []};
-%% See "A founder without a configuration".
-msg1(config_request, Peer, C = #core{role = leader, acfg = ACfg, commit = Commit}) ->
-    case lists:member(Peer, members(C)) of
-        true -> {C, [{send, Peer, {config, Commit, ACfg}}]};
-        false -> {C, []}
-    end;
-msg1(config_request, _Peer, C) ->
-    {C, []};
-msg1({config, Index, {final, New = {Members, _Spec}}}, _Peer, C = #core{id = Id, meta = Meta, commit = Commit}) when
-    Commit >= Index
-->
-    case lacks_config(C) andalso lists:member(Id, Members) of
-        true ->
-            Meta1 = Meta#{initial => New},
-            {C#core{meta = Meta1, acfg = {final, New}}, [{persist, #{meta => Meta1}}, {timer, election, reset}]};
-        false ->
-            {C, []}
-    end;
-msg1({config, _Index, _Config}, _Peer, C) ->
-    {C, []};
-msg1({catchup, From}, Peer, C = #core{commit = Commit, snap = Snap}) when From >= 1, From =< Snap ->
-    %% The entries have been removed. The state that the entries produced
-    %% is still held. The state as of the commit index serves as well as
-    %% the state as of the snapshot.
-    {C, [{send, Peer, {install, Commit, {C#core.mstate, C#core.sessions, C#core.acfg}}}]};
-msg1({catchup, From}, Peer, C = #core{commit = Commit, log = Log}) when From >= 1, From =< Commit ->
-    To = min(Commit, From + ?MAX_BATCH - 1),
-    {C, [{send, Peer, {learned, [{I, value(I, Log)} || I <- lists:seq(From, To)]}}]};
-msg1({catchup, _From}, _Peer, C) ->
-    {C, []};
-%% TLA+ CatchUp.
-msg1({install, Index, _Snapshot}, _Peer, C = #core{commit = Commit}) when Index =< Commit ->
-    {C, []};
-msg1({install, Index, {MState, Sessions, ACfg}}, _Peer, C0 = #core{role = Role, log = Log0}) ->
-    %% A leader cannot tell whether its own proposals below `Index' are the
-    %% values that were decided at those indexes. By the argument at
-    %% `learned' below, this leader has been deposed.
-    {C1, Follow} =
-        case Role of
-            leader -> follow(C0, undefined);
-            _ -> {C0, []}
-        end,
-    C2 = C1#core{
-        mstate = MState,
-        sessions = Sessions,
-        acfg = ACfg,
-        cfgs = maps:filter(fun(I, _) -> I > Index end, C1#core.cfgs),
-        commit = Index,
-        snap = Index,
-        log = maps:filter(fun(I, _) -> I > Index end, Log0),
-        last = max(C1#core.last, Index)
-    },
-    {C3, Applied} = advance(C2),
-    {C3, [{persist, #{snapshot => {Index, {MState, Sessions, ACfg}}}}] ++ Follow ++ Applied};
-msg1({learned, Entries}, Peer, C0 = #core{log = Log0, role = Role, epoch = Mine, snap = Snap}) ->
-    New = [{I, {learned, Value}} || {I, Value} <- Entries, I > Snap, not is_learned(I, Log0)],
-    %% TLA+ Conflict. A leader should learn no value from this message that
-    %% the leader did not propose itself, for two reasons:
-    %%   - Every undecided index that the leader knows of holds a proposal
-    %%     of the leader.
-    %%   - A lower epoch cannot have decided an index beyond those indexes
-    %%     without the phase-one quorum of the leader having reported it.
-    %% Therefore a later epoch decided the index in both of these cases:
-    %%   - The index is decided with a value that differs from the proposal
-    %%     of the leader.
-    %%   - The index is decided and the leader has not proposed at it.
-    %% The commit index of the leader must not come to cover such an index
-    %% while followers still read the commit index as "the leader's proposal
-    %% was decided". The leader also must not go on to propose at such an
-    %% index. The leader steps down.
-    Conflict =
-        C0#core.conflict_step_down andalso Role =:= leader andalso
-            lists:any(
-                fun({I, {learned, Value}}) ->
-                    case Log0 of
-                        #{I := {Mine, Value}} -> false;
-                        _ -> true
-                    end
-                end,
-                New
-            ),
-    {C1, Follow} =
-        case Conflict of
-            true -> follow(C0, undefined);
-            false -> {C0, []}
-        end,
-    Indexes = [I || {I, _} <- New],
-    C2 = (note(New, C1))#core{
-        log = maps:merge(Log0, maps:from_list(New)),
-        last = lists:max([C1#core.last | Indexes]),
-        acks = maps:without(Indexes, C1#core.acks)
-    },
-    {C3, Applied} = advance(C2),
-    %% A full batch means that the peer probably holds more decided entries.
-    %% This server asks for the next batch now and does not wait for the
-    %% next heartbeat. The request is sent only if the batch contained an
-    %% entry that this server did not hold, so that a repeated batch does
-    %% not produce a repeated request.
-    More = [{send, Peer, {catchup, C3#core.commit + 1}} || length(Entries) >= ?MAX_BATCH, New =/= []],
-    {C3, [{persist, #{entries => New}} || New =/= []] ++ Follow ++ Applied ++ More}.
-
-%% TLA+ FollowerCommit. Starting from the first uncommitted index, this
-%% function marks as decided every entry that the commit index of the leader
-%% covers and that is from the epoch of the leader. The function stops at
-%% the first index whose entry is not decided and is not from the epoch of
-%% the leader.
-mark(I, LeaderCommit, Epoch, Log, Marked) when I =< LeaderCommit ->
-    case Log of
-        #{I := {learned, _}} ->
-            mark(I + 1, LeaderCommit, Epoch, Log, Marked);
-        #{I := {Epoch, Value}} ->
-            Entry = {learned, Value},
-            mark(I + 1, LeaderCommit, Epoch, Log#{I := Entry}, [{I, Entry} | Marked]);
-        _ ->
-            {Log, lists:reverse(Marked)}
-    end;
-mark(_I, _LeaderCommit, _Epoch, Log, Marked) ->
-    {Log, lists:reverse(Marked)}.
-
-%% ---------------------------------------------------------------------------
-%% Roles
-%% ---------------------------------------------------------------------------
-
-%% Returns this server to the follower role. Every caller that was waiting
+%% @doc Returns this server to the follower role. Every caller that was waiting
 %% on this server as leader is told that the outcome is unknown. A later
 %% leader may still decide the value of such a caller.
-follow(C0 = #core{role = Role, pending = Pending}, Leader) ->
-    Failed =
-        [
-            {reply, From, {error, leadership_lost}}
-         || {_I, {_Tag, From, Kind}} <- lists:sort(maps:to_list(Pending)), Kind =/= silent
-        ] ++
-            [{reply, From, {error, leadership_lost}} || From <- [C0#core.reconf], From =/= undefined],
-    {C1, Enter} = become(follower, C0#core{
+-spec follow(core(), peace:member() | undefined) -> {core(), [effect()]}.
+follow(Core0 = #core{role = Role}, Leader) ->
+    Failed = leadership_lost_replies(Core0),
+    {Core, Enter} = become(follower, Core0#core{
         leader = Leader,
         epoch = undefined,
         promises = #{},
         prevote = undefined,
         asked = [],
-        reconf = undefined,
+        change_caller = undefined,
         acks = #{},
         pending = #{},
         heard = [],
-        echoes = #{},
+        lease = peace_core_lease:forget_echoes(Core0#core.lease),
         challenges = #{},
         verified = #{}
     }),
-    Effects =
-        Failed ++
-            Enter ++
-            [{timer, heartbeat, cancel} || Role =:= leader] ++
-            [{timer, election, reset}],
-    {C1, Effects}.
+    {Core, Failed ++ Enter ++ cancel_heartbeat(Role) ++ [{timer, election, reset}]}.
 
-become(Role, C = #core{role = Role}) ->
-    {C, []};
-become(Role, C) ->
-    C1 = C#core{role = Role},
-    {C1, enter_effects(C1)}.
+leadership_lost_replies(#core{pending = Pending, change_caller = Caller}) ->
+    Waiting = [
+        {reply, From, {error, leadership_lost}}
+     || {_Index, {_Tag, From, Kind}} <- lists:sort(maps:to_list(Pending)), Kind =/= silent
+    ],
+    Waiting ++ [{reply, Caller, {error, leadership_lost}} || Caller =/= undefined].
 
-enter_effects(#core{machine = Machine, role = Role, mstate = MState}) ->
-    machine_effects(peace_machine:state_enter(Machine, Role, MState)).
+cancel_heartbeat(leader) ->
+    [{timer, heartbeat, cancel}];
+cancel_heartbeat(_Role) ->
+    [].
 
-machine_effects([]) -> [];
-machine_effects(Effects) -> [{machine, Effects}].
+become(Role, Core = #core{role = Current}) when Role =:= Current ->
+    {Core, []};
+become(Role, Core0) ->
+    Core = Core0#core{role = Role},
+    {Core, enter_effects(Core)}.
 
-%% ---------------------------------------------------------------------------
-%% Applying
-%% ---------------------------------------------------------------------------
+enter_effects(#core{machine = Machine, role = Role, machine_state = MachineState}) ->
+    peace_core_learner:machine_effects(peace_machine:state_enter(Machine, Role, MachineState)).
 
-%% Applies every decided entry contiguous with the commit index.
-advance(C) ->
-    advance(C, []).
+-spec id(core()) -> peace:member().
+id(#core{id = Id}) ->
+    Id.
 
-advance(C = #core{commit = Commit, log = Log}, Acc) ->
-    I = Commit + 1,
+%% @doc Returns the address of a member. The address is the name and the
+%% node, without the incarnation.
+-spec address(peace:member() | undefined) -> peace:server_id() | undefined.
+address(Member) ->
+    peace_core_config:address(Member).
+
+%% @doc Returns whether this server has a configuration.
+-spec formed(core()) -> boolean().
+formed(Core) ->
+    members(Core) =/= [].
+
+-spec role(core()) -> peace:role().
+role(#core{role = Role}) ->
+    Role.
+
+-spec leader(core()) -> peace:member() | undefined.
+leader(#core{leader = Leader}) ->
+    Leader.
+
+%% @doc Returns every member of the configuration in force. During a
+%% configuration change, this is every member of both configurations.
+-spec members(core()) -> [peace:member()].
+members(#core{configs = Configs}) ->
+    peace_core_config:members(Configs).
+
+%% @doc The configuration in force.
+-spec config(core()) -> config().
+config(#core{configs = Configs}) ->
+    peace_core_config:in_force(Configs).
+
+-spec promised(core()) -> peace:epoch().
+promised(#core{promised = Promised}) ->
+    Promised.
+
+-spec commit_index(core()) -> non_neg_integer().
+commit_index(#core{commit_index = Commit}) ->
+    Commit.
+
+-spec last_index(core()) -> non_neg_integer().
+last_index(#core{last_index = Last}) ->
+    Last.
+
+-spec machine_state(core()) -> peace_machine:state().
+machine_state(#core{machine_state = MachineState}) ->
+    MachineState.
+
+%% @doc Returns the log as it should be in storage. The log holds every
+%% entry that this server holds. Each entry has the epoch that it was
+%% accepted in, or `learned'.
+-spec log(core()) -> #{peace:index() => entry()}.
+log(#core{log = Log}) ->
+    Log.
+
+%% @doc Returns the index of the snapshot of this server. The server holds
+%% no log entry at or below this index. Returns 0 if the server has no
+%% snapshot.
+-spec snapshot_index(core()) -> non_neg_integer().
+snapshot_index(#core{snapshot_index = SnapshotIndex}) ->
+    SnapshotIndex.
+
+%% @doc Returns every entry that this server knows to be decided and still
+%% holds, whether the entry is applied or not. Each entry is returned as
+%% `{usr, Value}' for a user value, `{cfg, Config}' for a configuration
+%% entry, or `noop'.
+-spec learned(core()) ->
+    #{peace:index() => {usr, peace_machine:value()} | {cfg, config()} | noop}.
+learned(#core{log = Log}) ->
+    maps:filtermap(fun decided_value/2, Log).
+
+decided_value(_Index, {learned, {'$usr', _Tag, Value}}) ->
+    {true, {usr, Value}};
+decided_value(_Index, {learned, {'$ses', _Tag, _Session, Value}}) ->
+    {true, {usr, Value}};
+decided_value(_Index, {learned, {'$noop', _Tag}}) ->
+    {true, noop};
+decided_value(_Index, {learned, {'$cfg', _Tag, Config}}) ->
+    {true, {cfg, Config}};
+decided_value(_Index, _Undecided) ->
+    false.
+
+-spec overview(core()) -> map().
+overview(Core = #core{}) ->
+    #{
+        id => address(Core#core.id),
+        member => Core#core.id,
+        role => Core#core.role,
+        passive => Core#core.passive,
+        gated => Core#core.gated,
+        leader => address(Core#core.leader),
+        members => lists:usort([address(Member) || Member <- members(Core)]),
+        config => config(Core),
+        promised => Core#core.promised,
+        epoch => Core#core.epoch,
+        commit_index => Core#core.commit_index,
+        snapshot_index => Core#core.snapshot_index,
+        propose_to => propose_to(Core),
+        preferred => Core#core.preferred,
+        sessions => maps:size(Core#core.sessions),
+        last_index => Core#core.last_index,
+        undecided => maps:size(Core#core.acks),
+        verified => lists:sort(maps:values(Core#core.verified)),
+        pending => maps:size(Core#core.pending),
+        machine_state => Core#core.machine_state
+    }.
+
+propose_to(#core{propose_to_quorum = true}) ->
+    quorum;
+propose_to(#core{propose_to_quorum = false}) ->
+    all.
+
+%% @doc Returns the `stored' events for a storage write that has returned.
+%% The write of a server contains a proposal of that server exactly when the
+%% epoch of the entry names the server.
+-spec stored_events(peace:member(), peace_storage:batch()) -> [event()].
+stored_events(Id, Batch) ->
+    ByEpoch = own_proposals(maps:get(entries, Batch, []), Id, #{}),
+    Sorted = lists:sort(maps:to_list(ByEpoch)),
+    [{stored, Epoch, lists:reverse(Indexes)} || {Epoch, Indexes} <- Sorted].
+
+own_proposals([], _Id, ByEpoch) ->
+    ByEpoch;
+own_proposals([{Index, {Epoch = {_Round, Owner}, _Value}} | Rest], Id, ByEpoch) when Owner =:= Id ->
+    Indexes = maps:get(Epoch, ByEpoch, []),
+    own_proposals(Rest, Id, ByEpoch#{Epoch => [Index | Indexes]});
+own_proposals([_Entry | Rest], Id, ByEpoch) ->
+    own_proposals(Rest, Id, ByEpoch).
+
+%% Whether a server sends no message of the protocol: the server is passive
+%% or its gate is closed. See "A passive server".
+is_silent(#core{passive = Passive, gated = Gated}) ->
+    Passive orelse Gated.
+
+%% Whether this server may start a campaign: no lease binds it, and it is
+%% electable.
+may_campaign(Core) ->
+    not fenced(Core) andalso is_electable(Core).
+
+%% A server campaigns only if it is a member and it has applied a
+%% configuration. A candidate needs a phase-one quorum of the configuration
+%% that it has applied. A server that has applied no configuration does not
+%% know which configuration was in force for the first index. A passive
+%% server does not campaign.
+is_electable(Core = #core{id = Id, configs = Configs}) ->
+    not is_silent(Core) andalso lists:member(Id, members(Core)) andalso
+        peace_core_config:has_applied(Configs).
+
+%% Whether this server is bound by a lease to the leader that it last
+%% accepted from.
+fenced(#core{now = Now, lease = Lease}) ->
+    peace_core_lease:is_bound(Now, Lease).
+
+%% An epoch higher than every epoch that this server has promised or seen.
+next_epoch(#core{id = Id, promised = Promised, seen = Seen}) ->
+    {Round, _Owner} = max(Promised, Seen),
+    {Round + 1, Id}.
+
+peers(Core = #core{id = Id}) ->
+    members(Core) -- [Id].
+
+is_phase_one_quorum(Set, #core{configs = Configs}) ->
+    peace_core_config:is_phase_one_quorum(Set, Configs).
+
+is_phase_two_quorum(Set, #core{configs = Configs}) ->
+    peace_core_config:is_phase_two_quorum(Set, Configs).
+
+%% The catchup is sent when the leader has decided indexes that this server
+%% cannot mark as decided from its own log. The entries at those indexes are
+%% missing, or they are from an older epoch.
+catchup_request(Peer, LeaderCommit, #core{commit_index = Commit}) when Commit < LeaderCommit ->
+    [{send, Peer, {catchup, Commit + 1}}];
+catchup_request(_Peer, _LeaderCommit, _Core) ->
+    [].
+
+%% Updates the configurations to match the entries that are written to the
+%% log.
+entries_written(Entries, Core = #core{configs = Configs}) ->
+    Core#core{configs = peace_core_config:entries_written(Entries, Configs)}.
+
+persist_entries([]) ->
+    [];
+persist_entries(Entries) ->
+    [{persist, #{entries => Entries}}].
+
+snapshot_contents(#core{machine_state = MachineState, sessions = Sessions, configs = Configs}) ->
+    {MachineState, Sessions, peace_core_config:applied(Configs)}.
+
+entries_from(From, Log) ->
+    lists:sort([
+        {Index, Epoch, Value}
+     || {Index, {Epoch, Value}} <- maps:to_list(Log), Index >= From
+    ]).
+
+is_learned(Index, Log) ->
     case Log of
-        #{I := {learned, Value}} ->
-            {C1, Effects} = apply_value(I, Value, C#core{commit = I}),
-            advance(C1, [Effects | Acc]);
+        #{Index := {learned, _Value}} ->
+            true;
         _ ->
-            {C, lists:append(lists:reverse(Acc))}
+            false
     end.
 
-apply_value(I, {'$usr', Tag, Value}, C = #core{machine = Machine, mstate = MState0, role = Role}) ->
-    {MState, Reply, Effects} = peace_machine:apply(Machine, #{index => I}, Value, MState0),
-    {C1, Replies} = resolve(I, Tag, Reply, C#core{mstate = MState}),
-    case Role of
-        leader -> {C1, Replies ++ machine_effects(Effects)};
-        _ -> {C1, Replies}
-    end;
-apply_value(I, {'$ses', Tag, {ClientId, Seq}, Value}, C = #core{sessions = Sessions}) ->
-    {Last, Replies} =
-        case Sessions of
-            #{ClientId := {window, Last0, Replies0, _At}} -> {Last0, Replies0};
-            _ -> {0, #{}}
-        end,
-    case Replies of
-        _ when Seq =:= Last + 1; Seq > Last, not C#core.session_order ->
-            #core{machine = Machine, mstate = MState0, role = Role, session_window = Window} = C,
-            {MState, Reply, Effects} = peace_machine:apply(Machine, #{index => I}, Value, MState0),
-            Replies1 = maps:remove(Seq - Window, Replies#{Seq => Reply}),
-            C1 = C#core{
-                mstate = MState,
-                sessions = evict(Sessions#{ClientId => {window, Seq, Replies1, I}}, C#core.max_sessions)
-            },
-            {C2, Answers} = resolve(I, Tag, Reply, C1),
-            case Role of
-                leader -> {C2, Answers ++ machine_effects(Effects)};
-                _ -> {C2, Answers}
-            end;
-        #{Seq := Reply} ->
-            %% The value was decided more than once. It is applied once. The
-            %% reply is the reply that was recorded the first time.
-            resolve(I, Tag, Reply, C);
-        _ when Seq > Last ->
-            %% A value of this client with a lower sequence number is not
-            %% yet applied. Applying this value would apply the values of
-            %% the client out of order.
-            resolve(I, Tag, {'$error', {session_gap, Last}}, C);
-        _ ->
-            %% This is a copy of a value that was applied. The reply is no
-            %% longer recorded.
-            resolve(I, Tag, {'$error', {session_superseded, Last}}, C)
-    end;
-apply_value(I, {'$cfg', Tag, Cfg}, C = #core{cfgs = Cfgs}) ->
-    %% The entry is now applied, so it is no longer a configuration entry
-    %% above the commit index.
-    resolve(I, Tag, ok, C#core{acfg = Cfg, cfgs = maps:remove(I, Cfgs)});
-apply_value(I, {'$noop', Tag}, C) ->
-    resolve(I, Tag, noop, C).
-
-%% Eviction is by index. Every server agrees on the index, so every server
-%% evicts the same client. A client that is evicted while it still has a
-%% value in flight loses the at-most-once protection for that value.
-evict(Sessions, Max) when map_size(Sessions) =< Max ->
-    Sessions;
-evict(Sessions, _Max) ->
-    {_At, Oldest} = lists:min([{At, ClientId} || {ClientId, {window, _Last, _Replies, At}} <- maps:to_list(Sessions)]),
-    maps:remove(Oldest, Sessions).
-
-%% Converts a session table that was stored by a version of peace that
-%% recorded one reply per client. That version stored `{Seq, Reply, At}'.
-sessions_in(Sessions) ->
-    maps:map(
-        fun
-            (_ClientId, {Seq, Reply, At}) -> {window, Seq, #{Seq => Reply}, At};
-            (_ClientId, Session) -> Session
-        end,
-        Sessions
-    ).
-
-%% ---------------------------------------------------------------------------
-%% Membership
-%% ---------------------------------------------------------------------------
-
-%% Whether this server holds no configuration: it has applied none, it
-%% has stored none, and its log has no configuration change.
-lacks_config(#core{acfg = ACfg, cfgs = Cfgs, meta = Meta}) ->
-    ACfg =:= ?NO_CONFIG andalso map_size(Cfgs) =:= 0 andalso not is_map_key(initial, Meta).
-
-%% The request for the configuration that formed the cluster. See "A
-%% founder without a configuration".
-config_request(Leader, LeaderCommit, C = #core{commit = Commit, config_request = Enabled}) ->
-    [{send, Leader, config_request} || Enabled, Commit >= LeaderCommit, lacks_config(C)].
-
-%% Stores the configuration that forms the cluster. See "Member identity".
-form(From, New, C) ->
-    form(From, New, none, C).
-
-%% `Base' is `{ok, MState}' when the cluster is formed with a machine state.
-%% See "Formation with a machine state".
-form(From, _New, _Base, C = #core{passive = true}) ->
-    {C, [{reply, From, {error, passive}}]};
-form(From, {Members0, Spec}, Base, C = #core{id = Id, meta = Meta, acfg = ACfg, cfgs = Cfgs, commit = Commit}) ->
-    New = {lists:usort(Members0), Spec},
-    Same =
-        case {Base, Meta} of
-            {none, _} -> not is_map_key(machine_state, Meta);
-            {{ok, MState}, #{machine_state := MState}} -> true;
-            {{ok, _}, _} -> false
-        end,
-    case Meta of
-        #{initial := New} when Same ->
-            {C, [{reply, From, ok}]};
-        #{initial := _Other} ->
-            {C, [{reply, From, {error, already_formed}}]};
-        _ when ACfg =/= ?NO_CONFIG; map_size(Cfgs) > 0; Commit > 0 ->
-            %% This server learned a configuration from the log of a
-            %% cluster.
-            {C, [{reply, From, {error, already_formed}}]};
-        _ ->
-            Valid =
-                case C#core.quorum_check of
-                    true -> peace_quorum:validate(Spec, Members0);
-                    false -> ok
-                end,
-            case {lists:member(Id, Members0), Valid} of
-                {false, _} ->
-                    {C, [{reply, From, {error, {not_named, Id}}}]};
-                {true, {error, Reason}} ->
-                    {C, [{reply, From, {error, {invalid_quorum, Reason}}}]};
-                {true, ok} when Base =:= none ->
-                    Meta1 = Meta#{initial => New},
-                    C1 = C#core{meta = Meta1, acfg = {final, New}},
-                    {C1, [{persist, #{meta => Meta1}}, {reply, From, ok}, {timer, election, reset}]};
-                {true, ok} ->
-                    {ok, Formed} = Base,
-                    %% The machine state is stored in `meta', in the same
-                    %% write as the configuration. `init/3' reads it as the
-                    %% state as of index 1.
-                    Meta1 = Meta#{initial => New, machine_state => Formed},
-                    Index = base_index(C#core.base_index),
-                    C1 = C#core{
-                        meta = Meta1, acfg = {final, New}, mstate = Formed, commit = Index, snap = Index, last = Index
-                    },
-                    {C1, [{persist, #{meta => Meta1}}, {reply, From, ok}, {timer, election, reset}]}
-            end
-    end.
-
-%% The index of a machine state that forms a cluster. See "Formation with a
-%% machine state". The index is 0 only with the planted bug
-%% `unsafe_no_base_index'.
-base_index(true) -> 1;
-base_index(false) -> 0.
-
-%% Replaces members. Each server in `News' takes the place of the member
-%% that has the same address and another incarnation. See "Member identity".
-replace(From, _News, C = #core{role = Role, leader = Leader}) when Role =/= leader ->
-    {C, [{reply, From, {error, {not_leader, address(Leader)}}}]};
-replace(From, News, C = #core{id = Id, acfg = ACfg, cfgs = Cfgs}) ->
-    case {ACfg, map_size(Cfgs)} of
-        {{final, {Members, Spec}}, 0} ->
-            Pairs = [{Old, New} || New <- lists:usort(News), Old <- Members, replaces(New, Old), not lists:member(New, Members)],
-            case {Pairs, [New || New <- News, not lists:member(New, Members), not replaceable(New, C)]} of
-                {_, [Unknown | _]} ->
-                    {C, [{reply, From, {error, {not_a_member, address(Unknown)}}}]};
-                {[], []} ->
-                    {C, [{reply, From, {ok, ok, address(Id)}}]};
-                _ ->
-                    Swap = fun(M) -> proplists:get_value(M, Pairs, M) end,
-                    reconfigure(From, {lists:map(Swap, Members), swap_spec(Spec, Pairs)}, C)
-            end;
-        _ ->
-            {C, [{reply, From, {error, reconfiguration_in_progress}}]}
-    end.
-
-%% Whether `New' has the address of a member and is not that member.
-replaceable(New, C) ->
-    lists:any(fun(Old) -> replaces(New, Old) end, members(C)) andalso not lists:member(New, members(C)).
-
-replaces(New, Old) ->
-    New =/= Old andalso address(New) =:= address(Old) andalso address(New) =/= New.
-
-%% Gives each new server the position of the member that it replaces.
-swap_spec({grid, Rows}, Pairs) ->
-    {grid, [[proplists:get_value(M, Pairs, M) || M <- Row] || Row <- Rows]};
-swap_spec({module, Mod, Arg}, Pairs) ->
-    case erlang:function_exported(Mod, replace_member, 3) of
-        true -> {module, Mod, lists:foldl(fun({Old, New}, A) -> Mod:replace_member(A, Old, New) end, Arg, Pairs)};
-        false -> {module, Mod, Arg}
-    end;
-swap_spec(Spec, _Pairs) ->
-    Spec.
-
-%% A leader replaces the members whose replacements have answered a
-%% challenge. The leader does this on the heartbeat, so that the servers
-%% that answer within one heartbeat interval are replaced by one change.
-replace_verified(C = #core{role = leader, verified = Verified, acfg = {final, _}, cfgs = Cfgs}) when
-    map_size(Verified) > 0, map_size(Cfgs) =:= 0
-->
-    %% A server whose address no longer names a member is left out, so
-    %% that it does not stop the replacement of the other servers.
-    News = [New || New <- maps:values(Verified), replaceable(New, C)],
-    replace(undefined, News, C#core{verified = #{}});
-replace_verified(C) ->
-    {C, []}.
-
-%% A member is given as a member, or as the address of a member of the
-%% configuration in force. The address stands for that member.
-resolve_members({Members0, Spec}, C) ->
-    Current = members(C),
-    Resolve = fun(M) ->
-        case [Old || Old <- Current, Old =/= M, address(Old) =:= M] of
-            [Old] -> Old;
-            _ -> M
-        end
-    end,
-    Spec1 =
-        case Spec of
-            {grid, Rows} when is_list(Rows) -> {grid, [lists:map(Resolve, Row) || Row <- Rows, is_list(Row)]};
-            _ -> Spec
-        end,
-    {lists:map(Resolve, Members0), Spec1}.
-
-reconfigure(From, _New, C = #core{role = Role, leader = Leader}) when Role =/= leader ->
-    {C, [{reply, From, {error, {not_leader, address(Leader)}}}]};
-reconfigure(From, Asked, C = #core{id = Id0, acfg = ACfg, cfgs = Cfgs, use_joint = UseJoint}) ->
-    Id = address(Id0),
-    {Members0, Spec} = resolve_members(Asked, C),
-    New = {lists:usort(Members0), Spec},
-    %% An address that is left names no member. A server that is added is
-    %% given with its incarnation.
-    Valid =
-        case [M || M = {Name, Node} <- Members0, is_atom(Name), is_atom(Node)] of
-            [] -> peace_quorum:validate(Spec, Members0);
-            [Unknown | _] -> {error, {unknown_member, Unknown}}
-        end,
-    case {ACfg, map_size(Cfgs), Valid} of
-        {{final, New}, 0, _} ->
-            {C, [{reply, From, {ok, ok, Id}}]};
-        {{final, Old}, 0, ok} when UseJoint ->
-            %% TLA+ MayIntroduce, `joint'. The caller that asked for the
-            %% change is answered when the final entry is applied.
-            {C1, Effects} = propose(undefined, silent, {cfg, {joint, Old, New}}, C),
-            {C1#core{reconf = From}, Effects};
-        {{final, _Old}, 0, ok} ->
-            propose(From, value, {cfg, {final, New}}, C);
-        {{final, _Old}, 0, {error, Reason = {unknown_member, _}}} ->
-            {C, [{reply, From, {error, Reason}}]};
-        {_, _, {error, Reason}} ->
-            {C, [{reply, From, {error, {invalid_quorum, Reason}}}]};
-        _ ->
-            {C, [{reply, From, {error, reconfiguration_in_progress}}]}
-    end.
-
-%% The actions that a leader must take for the configuration. This function
-%% runs after every event.
-membership(C = #core{role = leader, id = Id, acfg = ACfg, cfgs = Cfgs}) when map_size(Cfgs) =:= 0 ->
-    case ACfg of
-        {joint, _Old, New} ->
-            %% TLA+ MayIntroduce, `final'. The joint entry is decided and no
-            %% configuration entry has followed it. Whichever server is the
-            %% leader when this is the case proposes the final entry.
-            Kind =
-                case C#core.reconf of
-                    undefined -> silent;
-                    _ -> value
-                end,
-            {C1, Effects} = propose(C#core.reconf, Kind, {cfg, {final, New}}, C),
-            {C1#core{reconf = undefined}, Effects};
-        {final, {Members, _Spec}} ->
-            case lists:member(Id, Members) of
-                true -> {C, []};
-                %% This leader has completed its own removal. A server that
-                %% is still a member becomes the leader after this. The
-                %% members are first told that the change is decided. Until
-                %% one of the members knows that the change is decided, the
-                %% members cannot elect a leader without the servers that
-                %% they replaced.
-                false ->
-                    {C1, Follow} = follow(C, undefined),
-                    {C1, broadcast(C, []) ++ Follow}
-            end
-    end;
-membership(C) ->
-    {C, []}.
-
-%% ---------------------------------------------------------------------------
-%% Snapshots
-%% ---------------------------------------------------------------------------
-
-maybe_snapshot(
-    C = #core{commit = Commit, snap = Snap, snapshot_interval = Interval, snapshot_offset = Offset, log = Log}
-) when
-    is_integer(Interval),
-    %% The commit index has passed an index that is `Offset' above a
-    %% multiple of `Interval' since the last snapshot. `Interval' is added
-    %% so that the dividend is not negative.
-    (Commit + Interval - Offset) div Interval > (Snap + Interval - Offset) div Interval
-->
-    C1 = C#core{snap = Commit, log = maps:filter(fun(I, _) -> I > Commit end, Log)},
-    {C1, [{persist, #{snapshot => {Commit, {C#core.mstate, C#core.sessions, C#core.acfg}}}}]};
-maybe_snapshot(C) ->
-    {C, []}.
-
-%% Replies to the caller that is waiting on index I, if there is one.
-resolve(I, Tag, Reply, C = #core{pending = Pending, id = Id, mstate = MState}) ->
-    case maps:take(I, Pending) of
-        {{Tag, From, value}, Pending1} ->
-            Answer =
-                case Reply of
-                    {'$error', Reason} -> {error, Reason};
-                    _ -> {ok, Reply, address(Id)}
-                end,
-            {C#core{pending = Pending1}, [{reply, From, Answer}]};
-        {{Tag, _From, silent}, Pending1} ->
-            {C#core{pending = Pending1}, []};
-        {{_Other, _From, silent}, Pending1} ->
-            {C#core{pending = Pending1}, []};
-        {{Tag, From, {query, Fun}}, Pending1} ->
-            Result =
-                try
-                    {ok, Fun(MState), address(Id)}
-                catch
-                    Class:Reason -> {error, {query_failed, Class, Reason}}
-                end,
-            {C#core{pending = Pending1}, [{reply, From, Result}]};
-        {{_Other, From, _Kind}, Pending1} ->
-            %% The value of another leader was decided at this index. The
-            %% proposal of this leader was tied to this index, so the
-            %% proposal will never be decided.
-            {C#core{pending = Pending1}, [{reply, From, {error, leadership_lost}}]};
-        error ->
-            {C, []}
-    end.
-
-is_learned(I, Log) ->
-    case Log of
-        #{I := {learned, _}} -> true;
-        _ -> false
-    end.
-
-value(I, Log) ->
-    {_, Value} = maps:get(I, Log),
+value(Index, Log) ->
+    {_Epoch, Value} = maps:get(Index, Log),
     Value.

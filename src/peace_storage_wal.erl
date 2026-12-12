@@ -114,11 +114,19 @@
 -define(MARKER, 16#70656163).
 -define(CHUNK_BYTES, 1048576).
 
+%% The promised epoch, the `meta' and the entries above the snapshot that
+%% the files of the generation hold.
+-record(contents, {
+    promised :: undefined | peace:epoch(),
+    meta :: undefined | peace_storage:meta(),
+    entries :: #{peace:index() => peace_core:entry()}
+}).
+
 %% A checkpoint that is being written.
--record(ckpt, {
-    gen :: pos_integer(),
-    tmp :: file:filename_all(),
-    fd :: file:io_device(),
+-record(checkpoint, {
+    generation :: pos_integer(),
+    tmp_path :: file:filename_all(),
+    tmp_fd :: file:io_device(),
     index :: peace:index(),
     %% The chunks of the encoded snapshot that are not yet written, and the
     %% size of the encoded snapshot in bytes. See `peace_chunks'.
@@ -129,84 +137,235 @@
 -record(wal, {
     dir :: file:filename_all(),
     %% `file', or a module that replaces `file' in a fault injection test.
-    io :: module(),
-    gen :: non_neg_integer(),
-    fd :: file:io_device(),
-    promised :: undefined | peace:epoch(),
-    meta :: undefined | peace_storage:meta(),
-    entries :: #{peace:index() => peace_core:entry()},
-    chunk :: pos_integer(),
-    ckpt :: undefined | #ckpt{}
+    io_mod :: module(),
+    generation :: non_neg_integer(),
+    log_fd :: file:io_device(),
+    contents :: #contents{},
+    chunk_bytes :: pos_integer(),
+    checkpoint :: undefined | #checkpoint{}
 }).
 
-%% ---------------------------------------------------------------------------
-%% peace_storage
-%% ---------------------------------------------------------------------------
-
-open({Name, Node}, Args = #{dir := Base}) ->
-    Dir = filename:join(Base, lists:concat([Name, "@", Node])),
-    Io = maps:get(io, Args, file),
+open({Name, Node}, Args = #{dir := BaseDir}) ->
+    Dir = filename:join(BaseDir, lists:concat([Name, "@", Node])),
     ok = filelib:ensure_dir(filename:join(Dir, "file")),
-    {ok, Names} = file:list_dir(Dir),
-    _ = [file:delete(filename:join(Dir, N)) || N <- Names, filename:extension(N) =:= ".tmp"],
-    Ckpts = [G || {G, ".ckpt"} <- [parse_name(N) || N <- Names]],
-    Wals = [G || {G, ".wal"} <- [parse_name(N) || N <- Names]],
-    Gen = lists:max([0 | Ckpts]),
-    case Ckpts =:= [] andalso [G || G <- Wals, G > 0] =/= [] of
+    {ok, FileNames} = file:list_dir(Dir),
+    ok = delete_files(temporary_files(Dir, FileNames)),
+    Checkpoints = generations(FileNames, ".ckpt"),
+    Logs = generations(FileNames, ".wal"),
+    case is_checkpoint_missing(Checkpoints, Logs) of
         true ->
-            %% Only generation 0 has no checkpoint.
             {error, {missing_checkpoint, Dir}};
         false ->
-            case read_checkpoint(Dir, Gen) of
-                {ok, Promised0, Meta0, Snapshot, Entries0} ->
-                    _ = [
-                        file:delete(path(Dir, G, Ext))
-                     || {G, Ext} <- [{G, ".ckpt"} || G <- Ckpts] ++ [{G, ".wal"} || G <- Wals], G =/= Gen
-                    ],
-                    case replay(path(Dir, Gen, ".wal"), {Promised0, Meta0, Entries0}) of
-                        {ok, {Promised, Meta, Entries}} ->
-                            {ok, Fd} = open_log(Io, Dir, Gen),
-                            W = #wal{
-                                dir = Dir,
-                                io = Io,
-                                gen = Gen,
-                                fd = Fd,
-                                promised = Promised,
-                                meta = Meta,
-                                entries = Entries,
-                                chunk = maps:get(checkpoint_chunk_bytes, Args, ?CHUNK_BYTES)
-                            },
-                            {ok, W, stored(W, Snapshot)};
-                        {error, Reason} ->
-                            {error, Reason}
-                    end;
+            Generation = highest_generation(Checkpoints, 0),
+            OtherFiles = other_generation_files(Dir, Generation, Checkpoints, Logs),
+            open_generation(Dir, Generation, OtherFiles, Args)
+    end.
+
+temporary_files(Dir, FileNames) ->
+    [
+        filename:join(Dir, FileName)
+     || FileName <- FileNames, filename:extension(FileName) =:= ".tmp"
+    ].
+
+%% Returns the generations of the files that have the extension `Extension'
+%% and a hexadecimal number as the rest of the name.
+generations(FileNames, Extension) ->
+    [
+        list_to_integer(filename:rootname(FileName), 16)
+     || FileName <- FileNames, is_generation_file(FileName, Extension)
+    ].
+
+is_generation_file(FileName, Extension) ->
+    filename:extension(FileName) =:= Extension andalso
+        is_hexadecimal(filename:rootname(FileName)).
+
+is_hexadecimal(Text) ->
+    try list_to_integer(Text, 16) of
+        _Number ->
+            true
+    catch
+        error:badarg ->
+            false
+    end.
+
+%% Only generation 0 has no checkpoint.
+is_checkpoint_missing([], Logs) ->
+    highest_generation(Logs, 0) > 0;
+is_checkpoint_missing([_Checkpoint | _Rest], _Logs) ->
+    false.
+
+highest_generation([], Highest) ->
+    Highest;
+highest_generation([Generation | Rest], Highest) ->
+    highest_generation(Rest, max(Generation, Highest)).
+
+other_generation_files(Dir, Generation, Checkpoints, Logs) ->
+    [generation_file(Dir, Other, ".ckpt") || Other <- Checkpoints, Other =/= Generation] ++
+        [generation_file(Dir, Other, ".wal") || Other <- Logs, Other =/= Generation].
+
+open_generation(Dir, Generation, OtherFiles, Args) ->
+    case recover_generation(Dir, Generation, OtherFiles) of
+        {ok, Contents, Snapshot} ->
+            IoMod = maps:get(io, Args, file),
+            {ok, LogFd} = open_log(IoMod, Dir, Generation),
+            Wal = #wal{
+                dir = Dir,
+                io_mod = IoMod,
+                generation = Generation,
+                log_fd = LogFd,
+                contents = Contents,
+                chunk_bytes = maps:get(checkpoint_chunk_bytes, Args, ?CHUNK_BYTES)
+            },
+            {ok, Wal, stored(Contents, Snapshot)};
+        {error, Reason} ->
+            {error, Reason}
+    end.
+
+%% Reads the checkpoint and the log of the generation. Deletes the files of
+%% every other generation after the checkpoint is read without an error.
+recover_generation(Dir, Generation, OtherFiles) ->
+    case read_checkpoint(Dir, Generation) of
+        {ok, CheckpointContents, Snapshot} ->
+            ok = delete_files(OtherFiles),
+            case replay(generation_file(Dir, Generation, ".wal"), CheckpointContents) of
+                {ok, Contents} ->
+                    {ok, Contents, Snapshot};
                 {error, Reason} ->
                     {error, Reason}
+            end;
+        {error, Reason} ->
+            {error, Reason}
+    end.
+
+read_checkpoint(_Dir, 0) ->
+    {ok, #contents{entries = #{}}, undefined};
+read_checkpoint(Dir, Generation) ->
+    Path = generation_file(Dir, Generation, ".ckpt"),
+    case file:read_file(Path) of
+        {ok, <<Header:12/binary, Records/binary>>} when Header =:= ?HEADER ->
+            case read_checkpoint_records(Records, []) of
+                {ok, Contents, Snapshot} ->
+                    {ok, Contents, Snapshot};
+                damaged ->
+                    {error, {damaged_checkpoint, Path}}
+            end;
+        {ok, _Damaged} ->
+            {error, {damaged_checkpoint, Path}};
+        {error, Reason} ->
+            {error, {damaged_checkpoint, Path, Reason}}
+    end.
+
+%% Reads the records of a checkpoint. `ReversedChunks' holds the chunks of
+%% the snapshot that were read, in reverse order.
+%%
+%% A checkpoint whose last record has no `meta' was written by a version of
+%% this module without `meta'. A checkpoint that holds the snapshot in one
+%% record, and no chunk, was written by an earlier version of this module.
+read_checkpoint_records(Records, ReversedChunks) ->
+    case next_record(Records) of
+        {ok, {chunk, Chunk}, Rest} ->
+            read_checkpoint_records(Rest, [Chunk | ReversedChunks]);
+        {ok, {checkpoint, Promised, Index, Size, Entries, Meta}, <<>>} ->
+            Contents = #contents{promised = Promised, meta = Meta, entries = Entries},
+            read_snapshot(ReversedChunks, Index, Size, Contents);
+        {ok, {checkpoint, Promised, Index, Size, Entries}, <<>>} ->
+            Contents = #contents{promised = Promised, meta = undefined, entries = Entries},
+            read_snapshot(ReversedChunks, Index, Size, Contents);
+        {ok, {Promised, Snapshot, Entries}, <<>>} when ReversedChunks =:= [] ->
+            {ok, #contents{promised = Promised, meta = undefined, entries = Entries}, Snapshot};
+        _ ->
+            damaged
+    end.
+
+read_snapshot(ReversedChunks, Index, Size, Contents) ->
+    Chunks = lists:reverse(ReversedChunks),
+    try
+        case iolist_size(Chunks) =:= Size of
+            true ->
+                {ok, Contents, {Index, peace_chunks:decode(Chunks)}};
+            false ->
+                damaged
+        end
+    catch
+        error:badarg ->
+            damaged
+    end.
+
+%% Applies every record of the log to `Contents'. Removes a torn write from
+%% the end of the log.
+%%
+%% A log that is shorter than the header means that the server stopped while
+%% it created the log. `open_log/3' creates the log again.
+replay(Path, Contents) ->
+    case file:read_file(Path) of
+        {error, enoent} ->
+            {ok, Contents};
+        {ok, Short} when byte_size(Short) < byte_size(?HEADER) ->
+            ok = file:delete(Path),
+            {ok, Contents};
+        {ok, <<Header:12/binary, Records/binary>>} when Header =:= ?HEADER ->
+            replay_records(Path, Records, byte_size(Header), Contents);
+        {ok, _Damaged} ->
+            {error, {damaged_header, Path}};
+        {error, Reason} ->
+            {error, {read, Path, Reason}}
+    end.
+
+%% `Offset' is the position of `Records' in the log.
+replay_records(_Path, <<>>, _Offset, Contents) ->
+    {ok, Contents};
+replay_records(Path, Records, Offset, Contents) ->
+    case next_record(Records) of
+        {ok, Batch, Rest} ->
+            RestOffset = Offset + byte_size(Records) - byte_size(Rest),
+            replay_records(Path, Rest, RestOffset, apply_batch(Batch, Contents));
+        damaged ->
+            case valid_record_follows(Records) of
+                true ->
+                    {error, {damaged_record, Path, Offset}};
+                false ->
+                    ok = truncate(Path, Offset),
+                    {ok, Contents}
             end
     end.
 
-write(#{snapshot := _}, #wal{ckpt = #ckpt{}}) ->
+%% `Records' starts with a damaged record. Returns whether a valid record
+%% starts at any later position.
+valid_record_follows(<<_, Rest/binary>>) ->
+    valid_record_at_any(binary:matches(Rest, <<?MARKER:32>>), Rest).
+
+valid_record_at_any([], _Bytes) ->
+    false;
+valid_record_at_any([{Position, _Length} | Markers], Bytes) ->
+    <<_:Position/binary, Candidate/binary>> = Bytes,
+    next_record(Candidate) =/= damaged orelse valid_record_at_any(Markers, Bytes).
+
+truncate(Path, Offset) ->
+    {ok, LogFd} = file:open(Path, [read, write, raw, binary]),
+    {ok, Offset} = file:position(LogFd, Offset),
+    ok = file:truncate(LogFd),
+    ok = file:sync(LogFd),
+    file:close(LogFd).
+
+%% Returns the recovered data without the keys that have no value.
+stored(#contents{promised = Promised, meta = Meta, entries = Entries}, Snapshot) ->
+    Stored = #{entries => Entries, promised => Promised, meta => Meta, snapshot => Snapshot},
+    maps:filter(fun(_Key, Value) -> Value =/= undefined end, Stored).
+
+write(#{snapshot := _}, #wal{checkpoint = #checkpoint{}}) ->
     {error, checkpoint_in_progress};
-write(Batch = #{snapshot := _}, W) ->
-    {Promised, Meta, Entries} = apply_batch(Batch, {W#wal.promised, W#wal.meta, W#wal.entries}),
-    finish(snapshot_begin(Batch, W#wal{promised = Promised, meta = Meta, entries = Entries}));
-write(Batch, W) when map_size(Batch) =:= 0 ->
-    {ok, W};
-write(Batch, W = #wal{io = Io, fd = Fd, promised = Promised0, meta = Meta0, entries = Entries0}) ->
-    Record = record(maps:with([promised, meta, entries], Batch)),
-    case io_write(Io, Fd, Record) of
+write(Batch = #{snapshot := _}, Wal = #wal{contents = Contents}) ->
+    Begun = snapshot_begin(Batch, Wal#wal{contents = apply_batch(Batch, Contents)}),
+    finish_checkpoint(Begun);
+write(Batch, Wal) when map_size(Batch) =:= 0 ->
+    {ok, Wal};
+write(Batch, Wal = #wal{io_mod = IoMod, log_fd = LogFd, contents = Contents}) ->
+    Record = encode_record(maps:with([promised, meta, entries], Batch)),
+    case io_write(IoMod, LogFd, Record) of
         ok ->
-            %% A record that is written without a sync is covered by the
-            %% sync of the next record, because the sync covers the file.
-            Synced =
-                case Batch of
-                    #{sync := false} -> ok;
-                    _ -> io_sync(Io, Fd)
-                end,
-            case Synced of
+            case sync_unless_deferred(Batch, IoMod, LogFd) of
                 ok ->
-                    {Promised, Meta, Entries} = apply_batch(Batch, {Promised0, Meta0, Entries0}),
-                    {ok, W#wal{promised = Promised, meta = Meta, entries = Entries}};
+                    {ok, Wal#wal{contents = apply_batch(Batch, Contents)}};
                 {error, Reason} ->
                     {error, {sync, Reason}}
             end;
@@ -214,250 +373,189 @@ write(Batch, W = #wal{io = Io, fd = Fd, promised = Promised0, meta = Meta0, entr
             {error, {write, Reason}}
     end.
 
-close(#wal{fd = Fd}) ->
-    _ = file:close(Fd),
-    ok.
+%% Performs the rest of a checkpoint in one call.
+finish_checkpoint({more, Wal}) ->
+    finish_checkpoint(snapshot_continue(Wal));
+finish_checkpoint({done, Wal}) ->
+    {ok, Wal};
+finish_checkpoint({error, Reason}) ->
+    {error, Reason}.
 
-%% ---------------------------------------------------------------------------
-%% Checkpoints
-%% ---------------------------------------------------------------------------
+%% A record that is written without a sync is covered by the sync of the
+%% next record, because the sync covers the file.
+sync_unless_deferred(#{sync := false}, _IoMod, _LogFd) ->
+    ok;
+sync_unless_deferred(_Batch, IoMod, LogFd) ->
+    io_sync(IoMod, LogFd).
+
+close(#wal{log_fd = LogFd}) ->
+    _ = file:close(LogFd),
+    ok.
 
 %% @doc Starts a checkpoint. See "Files" and "Writes during a checkpoint"
 %% in the module documentation. The result `more' means that
 %% `snapshot_continue/1' must be called.
-snapshot_begin(#{snapshot := _}, #wal{ckpt = #ckpt{}}) ->
+snapshot_begin(#{snapshot := _}, #wal{checkpoint = #checkpoint{}}) ->
     {error, checkpoint_in_progress};
-snapshot_begin(#{snapshot := {Index, Snapshot}}, W = #wal{dir = Dir, io = Io, gen = Gen0}) ->
-    Gen = Gen0 + 1,
-    Tmp = path(Dir, Gen, ".ckpt.tmp"),
+snapshot_begin(#{snapshot := {Index, Snapshot}}, Wal) ->
+    #wal{dir = Dir, io_mod = IoMod, generation = Generation, chunk_bytes = ChunkBytes} = Wal,
+    TmpPath = generation_file(Dir, Generation + 1, ".ckpt.tmp"),
     try
-        {ok, Fd} = io_open(Io, Tmp, [write, raw, binary]),
-        ok = io_write(Io, Fd, ?HEADER),
-        {Chunks, Size} = peace_chunks:encode(Snapshot, W#wal.chunk),
-        {more, W#wal{ckpt = #ckpt{gen = Gen, tmp = Tmp, fd = Fd, index = Index, chunks = Chunks, size = Size}}}
+        {ok, TmpFd} = io_open(IoMod, TmpPath, [write, raw, binary]),
+        ok = io_write(IoMod, TmpFd, ?HEADER),
+        {Chunks, Size} = peace_chunks:encode(Snapshot, ChunkBytes),
+        Checkpoint = #checkpoint{
+            generation = Generation + 1,
+            tmp_path = TmpPath,
+            tmp_fd = TmpFd,
+            index = Index,
+            chunks = Chunks,
+            size = Size
+        },
+        {more, Wal#wal{checkpoint = Checkpoint}}
     catch
-        error:{badmatch, Error} -> {error, {checkpoint, Error}}
+        error:{badmatch, Error} ->
+            {error, {checkpoint, Error}}
     end.
 
 %% @doc Writes the next chunk of the checkpoint. The call after the last
 %% chunk completes the checkpoint and returns `done'.
-snapshot_continue(W = #wal{io = Io, ckpt = Ckpt = #ckpt{fd = Fd, chunks = [Chunk | Chunks]}}) ->
-    %% The chunk is synced here, so that the sync of the last call does not
-    %% cover the whole snapshot.
-    case {io_write(Io, Fd, record({chunk, iolist_to_binary(Chunk)})), io_sync(Io, Fd)} of
-        {ok, ok} -> {more, W#wal{ckpt = Ckpt#ckpt{chunks = Chunks}}};
-        Error -> {error, {checkpoint, Error}}
-    end;
-snapshot_continue(W = #wal{dir = Dir, io = Io, gen = Gen0, fd = Fd0, promised = Promised, ckpt = Ckpt}) ->
-    #ckpt{gen = Gen, tmp = Tmp, fd = TmpFd, index = Index, chunks = [], size = Size} = Ckpt,
-    Entries = maps:filter(fun(I, _) -> I > Index end, W#wal.entries),
+%%
+%% Each chunk is synced in the call that writes it, so that the sync of the
+%% last call does not cover the whole snapshot.
+snapshot_continue(Wal = #wal{checkpoint = #checkpoint{chunks = [Chunk | Chunks]}}) ->
+    #wal{io_mod = IoMod, checkpoint = Checkpoint = #checkpoint{tmp_fd = TmpFd}} = Wal,
+    Written = io_write(IoMod, TmpFd, encode_record({chunk, iolist_to_binary(Chunk)})),
+    Synced = io_sync(IoMod, TmpFd),
+    Remaining = Checkpoint#checkpoint{chunks = Chunks},
+    chunk_write_result(Written, Synced, Wal#wal{checkpoint = Remaining});
+snapshot_continue(Wal = #wal{dir = Dir, io_mod = IoMod, checkpoint = Checkpoint}) ->
+    #wal{generation = OldGeneration, log_fd = OldLogFd, contents = OldContents} = Wal,
+    #checkpoint{generation = Generation, tmp_path = TmpPath, tmp_fd = TmpFd, chunks = []} =
+        Checkpoint,
+    Contents = contents_above_checkpoint(OldContents, Checkpoint),
     try
-        ok = io_write(Io, TmpFd, record({checkpoint, Promised, Index, Size, Entries, W#wal.meta})),
-        ok = io_sync(Io, TmpFd),
+        ok = io_write(IoMod, TmpFd, encode_checkpoint_end(Contents, Checkpoint)),
+        ok = io_sync(IoMod, TmpFd),
         ok = file:close(TmpFd),
-        ok = io_rename(Io, Tmp, path(Dir, Gen, ".ckpt")),
-        ok = sync_dir(Io, Dir),
-        {ok, Fd} = open_log(Io, Dir, Gen),
-        _ = file:close(Fd0),
-        _ = file:delete(path(Dir, Gen0, ".wal")),
-        _ = file:delete(path(Dir, Gen0, ".ckpt")),
-        {done, W#wal{gen = Gen, fd = Fd, entries = Entries, ckpt = undefined}}
+        ok = io_rename(IoMod, TmpPath, generation_file(Dir, Generation, ".ckpt")),
+        ok = sync_dir(IoMod, Dir),
+        {ok, LogFd} = open_log(IoMod, Dir, Generation),
+        _ = file:close(OldLogFd),
+        _ = file:delete(generation_file(Dir, OldGeneration, ".wal")),
+        _ = file:delete(generation_file(Dir, OldGeneration, ".ckpt")),
+        {done, Wal#wal{
+            generation = Generation,
+            log_fd = LogFd,
+            contents = Contents,
+            checkpoint = undefined
+        }}
     catch
-        error:{badmatch, Error} -> {error, {checkpoint, Error}}
+        error:{badmatch, Error} ->
+            {error, {checkpoint, Error}}
     end.
 
-%% Performs the rest of a checkpoint in one call.
-finish({more, W}) -> finish(snapshot_continue(W));
-finish({done, W}) -> {ok, W};
-finish({error, Reason}) -> {error, Reason}.
+chunk_write_result(ok, ok, Wal) ->
+    {more, Wal};
+chunk_write_result(Written, Synced, _Wal) ->
+    {error, {checkpoint, {Written, Synced}}}.
 
-read_checkpoint(_Dir, 0) ->
-    {ok, undefined, undefined, undefined, #{}};
-read_checkpoint(Dir, Gen) ->
-    File = path(Dir, Gen, ".ckpt"),
-    case file:read_file(File) of
-        {ok, <<Header:12/binary, Rest/binary>>} when Header =:= ?HEADER ->
-            case read_chunks(Rest, []) of
-                {ok, Promised, Meta, Snapshot, Entries} -> {ok, Promised, Meta, Snapshot, Entries};
-                damaged -> {error, {damaged_checkpoint, File}}
-            end;
-        {ok, _} ->
-            {error, {damaged_checkpoint, File}};
-        {error, Reason} ->
-            {error, {damaged_checkpoint, File, Reason}}
-    end.
+contents_above_checkpoint(Contents = #contents{entries = Entries}, #checkpoint{index = Index}) ->
+    IsAbove = fun(EntryIndex, _Entry) -> EntryIndex > Index end,
+    Contents#contents{entries = maps:filter(IsAbove, Entries)}.
 
-%% Reads the records of a checkpoint. `Chunks' holds the chunks of the
-%% snapshot that were read, in reverse order.
-read_chunks(Bin, Chunks) ->
-    case next_record(Bin) of
-        {ok, {chunk, Part}, Rest} ->
-            read_chunks(Rest, [Part | Chunks]);
-        {ok, {checkpoint, Promised, Index, Size, Entries, Meta}, <<>>} ->
-            read_snapshot(Chunks, Promised, Index, Size, Entries, Meta);
-        {ok, {checkpoint, Promised, Index, Size, Entries}, <<>>} ->
-            %% A checkpoint that a version of this module without `meta'
-            %% wrote.
-            read_snapshot(Chunks, Promised, Index, Size, Entries, undefined);
-        {ok, {Promised, Snapshot, Entries}, <<>>} when Chunks =:= [] ->
-            %% A checkpoint that an earlier version of this module wrote. It
-            %% holds the snapshot in one record.
-            {ok, Promised, undefined, Snapshot, Entries};
-        _ ->
-            damaged
-    end.
-
-read_snapshot(Chunks, Promised, Index, Size, Entries, Meta) ->
-    Ordered = lists:reverse(Chunks),
-    try iolist_size(Ordered) =:= Size andalso {ok, peace_chunks:decode(Ordered)} of
-        false -> damaged;
-        {ok, Snapshot} -> {ok, Promised, Meta, {Index, Snapshot}, Entries}
-    catch
-        error:badarg -> damaged
-    end.
-
-%% ---------------------------------------------------------------------------
-%% The log
-%% ---------------------------------------------------------------------------
+%% The last record of a checkpoint.
+encode_checkpoint_end(Contents, #checkpoint{index = Index, size = Size}) ->
+    #contents{promised = Promised, meta = Meta, entries = Entries} = Contents,
+    encode_record({checkpoint, Promised, Index, Size, Entries, Meta}).
 
 %% Opens the log of a generation for appending. Creates the log if it does
 %% not exist.
-open_log(Io, Dir, Gen) ->
-    File = path(Dir, Gen, ".wal"),
-    case filelib:is_regular(File) of
+open_log(IoMod, Dir, Generation) ->
+    Path = generation_file(Dir, Generation, ".wal"),
+    case filelib:is_regular(Path) of
         true ->
-            io_open(Io, File, [append, raw, binary]);
+            io_open(IoMod, Path, [append, raw, binary]);
         false ->
-            case io_open(Io, File, [append, raw, binary]) of
-                {ok, Fd} ->
-                    case {io_write(Io, Fd, ?HEADER), io_sync(Io, Fd), sync_dir(Io, Dir)} of
-                        {ok, ok, ok} -> {ok, Fd};
-                        Error -> {error, {create_log, Error}}
-                    end;
-                {error, Reason} ->
-                    {error, Reason}
-            end
+            create_log(IoMod, Dir, Path)
     end.
 
-%% Applies every record of the log to `Acc'. Removes a torn write from the
-%% end of the log.
-replay(File, Acc) ->
-    case file:read_file(File) of
-        {error, enoent} ->
-            {ok, Acc};
-        {ok, Bin} when byte_size(Bin) < byte_size(?HEADER) ->
-            %% The server stopped while it created the log. `open_log/3'
-            %% creates the log again.
-            ok = file:delete(File),
-            {ok, Acc};
-        {ok, <<Header:12/binary, Rest/binary>>} when Header =:= ?HEADER ->
-            replay(File, Rest, byte_size(Header), Acc);
-        {ok, _} ->
-            {error, {damaged_header, File}};
+create_log(IoMod, Dir, Path) ->
+    case io_open(IoMod, Path, [append, raw, binary]) of
+        {ok, LogFd} ->
+            Written = io_write(IoMod, LogFd, ?HEADER),
+            Synced = io_sync(IoMod, LogFd),
+            DirSynced = sync_dir(IoMod, Dir),
+            create_log_result(Written, Synced, DirSynced, LogFd);
         {error, Reason} ->
-            {error, {read, File, Reason}}
+            {error, Reason}
     end.
 
-replay(_File, <<>>, _Offset, Acc) ->
-    {ok, Acc};
-replay(File, Bin, Offset, Acc) ->
-    case next_record(Bin) of
-        {ok, Batch, Rest} ->
-            replay(File, Rest, Offset + byte_size(Bin) - byte_size(Rest), apply_batch(Batch, Acc));
-        damaged ->
-            case valid_record_follows(Bin) of
-                true ->
-                    {error, {damaged_record, File, Offset}};
-                false ->
-                    ok = truncate(File, Offset),
-                    {ok, Acc}
-            end
-    end.
+create_log_result(ok, ok, ok, LogFd) ->
+    {ok, LogFd};
+create_log_result(Written, Synced, DirSynced, _LogFd) ->
+    {error, {create_log, {Written, Synced, DirSynced}}}.
 
-next_record(<<?MARKER:32, Len:64, Crc:32, Payload:Len/binary, Rest/binary>>) ->
-    case erlang:crc32([<<Len:64>>, Payload]) of
-        Crc -> {ok, binary_to_term(Payload), Rest};
-        _ -> damaged
-    end;
-next_record(_Bin) ->
-    damaged.
-
-%% `Bin' starts with a damaged record. Returns whether a valid record
-%% starts at any later position.
-valid_record_follows(<<_, Rest/binary>>) ->
-    lists:any(
-        fun({Pos, _Len}) ->
-            <<_:Pos/binary, Candidate/binary>> = Rest,
-            next_record(Candidate) =/= damaged
-        end,
-        binary:matches(Rest, <<?MARKER:32>>)
-    ).
-
-truncate(File, Offset) ->
-    {ok, Fd} = file:open(File, [read, write, raw, binary]),
-    {ok, Offset} = file:position(Fd, Offset),
-    ok = file:truncate(Fd),
-    ok = file:sync(Fd),
-    file:close(Fd).
-
-record(Term) ->
-    Payload = term_to_binary(Term),
-    Len = byte_size(Payload),
-    [<<?MARKER:32, Len:64, (erlang:crc32([<<Len:64>>, Payload])):32>>, Payload].
-
-%% ---------------------------------------------------------------------------
-%% Internals
-%% ---------------------------------------------------------------------------
-
-apply_batch(Batch, {Promised0, Meta0, Entries0}) ->
-    {
-        maps:get(promised, Batch, Promised0),
-        maps:get(meta, Batch, Meta0),
-        maps:merge(Entries0, maps:from_list(maps:get(entries, Batch, [])))
-    }.
-
-stored(#wal{promised = Promised, meta = Meta, entries = Entries}, Snapshot) ->
-    maps:from_list(
-        [{entries, Entries}] ++
-            [{promised, Promised} || Promised =/= undefined] ++
-            [{meta, Meta} || Meta =/= undefined] ++
-            [{snapshot, Snapshot} || Snapshot =/= undefined]
-    ).
-
-path(Dir, Gen, Ext) ->
-    filename:join(Dir, lists:flatten(io_lib:format("~16.16.0b~s", [Gen, Ext]))).
-
-%% Returns `{Gen, Ext}' for the name of a checkpoint or a log, and `other'
-%% for any other name.
-parse_name(Name) ->
-    Ext = filename:extension(Name),
-    try list_to_integer(filename:rootname(Name), 16) of
-        Gen when Ext =:= ".ckpt"; Ext =:= ".wal" -> {Gen, Ext};
-        _ -> other
-    catch
-        error:badarg -> other
-    end.
-
-sync_dir(Io, Dir) ->
+sync_dir(IoMod, Dir) ->
     case file:open(Dir, [read, raw, directory]) of
-        {ok, Fd} ->
-            Result = io_sync(Io, Fd),
-            _ = file:close(Fd),
+        {ok, DirFd} ->
+            Result = io_sync(IoMod, DirFd),
+            _ = file:close(DirFd),
             Result;
         {error, Reason} ->
             {error, Reason}
     end.
 
+encode_record(Term) ->
+    Payload = term_to_binary(Term),
+    Length = byte_size(Payload),
+    Crc = erlang:crc32([<<Length:64>>, Payload]),
+    [<<?MARKER:32, Length:64, Crc:32>>, Payload].
+
+generation_file(Dir, Generation, Extension) ->
+    filename:join(Dir, lists:flatten(io_lib:format("~16.16.0b~s", [Generation, Extension]))).
+
 %% The operations that a fault injection test replaces. The calls to `file'
 %% are written out, so that the simulation can redirect them.
-io_open(file, File, Modes) -> file:open(File, Modes);
-io_open(Io, File, Modes) -> Io:open(File, Modes).
+io_open(file, Path, Modes) ->
+    file:open(Path, Modes);
+io_open(IoMod, Path, Modes) ->
+    IoMod:open(Path, Modes).
 
-io_write(file, Fd, Data) -> file:write(Fd, Data);
-io_write(Io, Fd, Data) -> Io:write(Fd, Data).
+io_write(file, IoFd, Data) ->
+    file:write(IoFd, Data);
+io_write(IoMod, IoFd, Data) ->
+    IoMod:write(IoFd, Data).
 
-io_sync(file, Fd) -> file:datasync(Fd);
-io_sync(Io, Fd) -> Io:datasync(Fd).
+io_sync(file, IoFd) ->
+    file:datasync(IoFd);
+io_sync(IoMod, IoFd) ->
+    IoMod:datasync(IoFd).
 
-io_rename(file, From, To) -> file:rename(From, To);
-io_rename(Io, From, To) -> Io:rename(From, To).
+io_rename(file, FromPath, ToPath) ->
+    file:rename(FromPath, ToPath);
+io_rename(IoMod, FromPath, ToPath) ->
+    IoMod:rename(FromPath, ToPath).
+
+next_record(<<?MARKER:32, Length:64, Crc:32, Payload:Length/binary, Rest/binary>>) ->
+    case erlang:crc32([<<Length:64>>, Payload]) =:= Crc of
+        true ->
+            {ok, binary_to_term(Payload), Rest};
+        false ->
+            damaged
+    end;
+next_record(_Bytes) ->
+    damaged.
+
+apply_batch(Batch, #contents{promised = Promised, meta = Meta, entries = Entries}) ->
+    #contents{
+        promised = maps:get(promised, Batch, Promised),
+        meta = maps:get(meta, Batch, Meta),
+        entries = maps:merge(Entries, maps:from_list(maps:get(entries, Batch, [])))
+    }.
+
+delete_files([]) ->
+    ok;
+delete_files([Path | Rest]) ->
+    _ = file:delete(Path),
+    delete_files(Rest).

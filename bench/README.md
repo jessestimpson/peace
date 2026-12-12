@@ -451,7 +451,7 @@ log entries, so the leader sends its machine state.
 
 The changes of milestone 4 are:
 
-1. `settle` in `peace_core` tests only the indexes whose acknowledgements
+1. `decide/2` in `peace_core` (named `settle` at the time) tests only the indexes whose acknowledgements
    changed. It tested every undecided index for each event.
 2. `peace_server` merges the storage batches of a group in linear time. The
    merge was quadratic in the size of the group.

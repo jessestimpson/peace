@@ -5,7 +5,7 @@ them.
 
 | Model | Subject | Checked with |
 |---|---|---|
-| `FlexiblePaxos.tla` | The protocol in [`src/peace_core.erl`](../src/peace_core.erl) | TLC |
+| `FlexiblePaxos.tla` | The protocol in [`src/peace_core.erl`](../src/peace_core.erl), [`src/peace_core_membership.erl`](../src/peace_core_membership.erl) and [`src/peace_core_config.erl`](../src/peace_core_config.erl) | TLC |
 | `FlexiblePaxosInd.tla` | The same protocol, with an inductive invariant | Apalache, and TLC for refinement |
 | `Reconfig.tla` | Membership change | TLC |
 | `Replace.tla` | Replacement of a member that lost its state | TLC |

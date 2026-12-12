@@ -108,14 +108,18 @@ init({module, Mod, Args}) ->
 -spec apply(machine(), meta(), value(), state()) -> {state(), reply(), effects()}.
 apply({module, Mod, _Args}, Meta, Value, State) ->
     case Mod:apply(Meta, Value, State) of
-        {State1, Reply} -> {State1, Reply, []};
-        {State1, Reply, Effects} when is_list(Effects) -> {State1, Reply, Effects}
+        {NewState, Reply} ->
+            {NewState, Reply, []};
+        {NewState, Reply, Effects} when is_list(Effects) ->
+            {NewState, Reply, Effects}
     end.
 
 %% @private
 -spec state_enter(machine(), peace:role(), state()) -> effects().
 state_enter({module, Mod, _Args}, Role, State) ->
     case erlang:function_exported(Mod, state_enter, 2) of
-        true -> Mod:state_enter(Role, State);
-        false -> []
+        true ->
+            Mod:state_enter(Role, State);
+        false ->
+            []
     end.
