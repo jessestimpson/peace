@@ -9,6 +9,7 @@
 -module(peace_dst_client).
 
 -include("peace_eta.hrl").
+-include("peace_msg.hrl").
 
 -export([value/5, pipeline/3, query/3, reconfigure/5, restart/1, deliver/6, form/3, form/4, activate/1]).
 
@@ -183,6 +184,7 @@ submit(Fun, Attempts, Again) ->
             Attempts > 1, (Reason =:= no_leader orelse Reason =:= noproc orelse Reason =:= overloaded)
         ->
             _ = Reason =:= overloaded andalso peace_dst:bump(overloaded),
+            ok = peace_dst:bump(retries),
             timer:sleep(?RETRY_AFTER_MS),
             submit(Fun, Attempts - 1, Again);
         {error, Reason} when
@@ -190,6 +192,7 @@ submit(Fun, Attempts, Again) ->
         ->
             {rejected, Reason};
         _Unknown when Again, Attempts > 1 ->
+            ok = peace_dst:bump(retries),
             timer:sleep(?RETRY_AFTER_MS),
             submit(Fun, Attempts - 1, Again);
         Other ->
@@ -203,7 +206,14 @@ submit(Fun, Attempts, Again) ->
 deliver(To, From, Receiver, Msg, FromRange, ToRange) ->
     ?ETA_LABEL(rumour),
     Version = peace_wire:choose(FromRange, ToRange),
-    _ = erlang:send(To, {peace_msg, Version, FromRange, From, Receiver, peace_wire:encode(Version, Msg)}, [noconnect]),
+    Envelope = #peace_msg{
+        version = Version,
+        range = FromRange,
+        from = From,
+        to = Receiver,
+        body = peace_wire:encode(Version, Msg)
+    },
+    _ = erlang:send(To, Envelope, [noconnect]),
     ok.
 
 %% Activates a passive server. See `peace:activate/2'.

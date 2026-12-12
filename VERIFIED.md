@@ -251,7 +251,7 @@ model is one incarnation of a server.
 ## Simulation workloads
 
 The entries with the method `SIM` and the bound "every run" refer to these
-workloads of [dst/peace_dst.erl](dst/peace_dst.erl): faults, churn,
+workloads of [dst/peace_dst.erl](dst/peace_dst.erl): happy path, faults, churn,
 membership, dets, write-ahead log, storage loss, gates, passive servers,
 formation with a machine state, and upgrade. [README.md](README.md),
 "Deterministic simulation", describes each one.

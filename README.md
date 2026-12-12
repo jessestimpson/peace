@@ -608,6 +608,7 @@ Workloads:
 
 | Workload | What it does |
 |---|---|
+| Happy path | 5 operations with no faults: start, form, and 3 client requests. The driver starts an operation only when no process is runnable, so the operations do not overlap. 20 runs. No client retries a request in any run. Use the run to follow one request through peace. |
 | Faults | Servers are disconnected, killed, and restarted from their disks |
 | Churn | Forced elections, two-server partitions, and delayed `learned` messages |
 | Membership | The cluster moves between five configurations of five servers |

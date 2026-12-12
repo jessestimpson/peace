@@ -346,7 +346,9 @@
     check/1,
     check_final/2,
     settle_done/1,
-    terminate/1
+    terminate/1,
+    describe/1,
+    describe_op/1
 ]).
 -export([stats/0, reset_stats/0, id/1, bump/1, gate_open/2]).
 
@@ -459,6 +461,105 @@ init(_Seed, Config) ->
         booted => false,
         clients => 0
     }}.
+
+%% Describes the workload of a run for a page of `eta_explore'. The key
+%% `workload' of the config names a workload that has its own description.
+%% `peace_dst_tests:happy_path/1' sets it.
+describe(Config = #{workload := happy_path}) ->
+    #{
+        title => <<"Happy path">>,
+        text =>
+            <<
+                "Three servers start, form a cluster and elect a leader. Then three clients run one after "
+                "another. Each client submits one value or reads the decided log. An operation starts only "
+                "when no process is runnable, so the operations do not overlap. The network drops and delays "
+                "nothing, and no server fails. The harness checks its invariants after every step. At the end "
+                "the harness checks that every server has applied the same values."
+            >>,
+        facts => facts(Config)
+    };
+describe(Config) ->
+    Mode = maps:get(mode, Config, correct),
+    #{
+        title => title(Mode),
+        text => iolist_to_binary(lists:join(" ", [S || S <- sentences(Config), S =/= <<>>])),
+        facts => facts(Config)
+    }.
+
+title(correct) -> <<"Simulation of peace">>;
+title(Mode) -> <<"Planted bug: ", (atom_to_binary(Mode))/binary>>.
+
+sentences(Config) ->
+    N = maps:get(servers, Config, 3),
+    [
+        iolist_to_binary(io_lib:format("~b servers start and form a cluster. Clients submit values and read the decided log.", [N])),
+        flag(Config, faults, true, <<"The harness also cuts servers off, heals the cuts, and kills and restarts servers.">>),
+        flag(Config, churn, false, <<"Churn forces elections, splits the cluster in two, and delivers old learned messages.">>),
+        flag(Config, reconfigure, false, <<"Clients ask the leader to change to other configurations of members.">>),
+        flag(Config, storage_loss, false, <<"A restarted server loses its disk and asks to replace the member that it was.">>),
+        flag(Config, gates, false, <<"The harness closes and opens the gates of servers.">>),
+        flag(Config, passive, false, <<"A restarted server is passive until a client activates it.">>),
+        flag(Config, upgrade, false, <<"The harness restarts servers with a later or an earlier range of message versions.">>),
+        mode_sentence(maps:get(mode, Config, correct)),
+        <<"The harness checks its invariants after every step.">>
+    ].
+
+flag(Config, Key, Default, Sentence) ->
+    case maps:get(Key, Config, Default) of
+        false -> <<>>;
+        _ -> Sentence
+    end.
+
+mode_sentence(correct) ->
+    <<>>;
+mode_sentence(Mode) ->
+    <<"The run has the planted bug ", (atom_to_binary(Mode))/binary,
+        ", which the module doc of peace_dst describes. An invariant is expected to fail.">>.
+
+facts(Config) ->
+    maps:merge(
+        #{servers => maps:get(servers, Config, 3), quorum => maps:get(quorum, Config, majority)},
+        maps:without([workload, history], Config)
+    ).
+
+%% Describes one operation for a page of `eta_explore'. A server is named by
+%% its index, as in the operation.
+describe_op(boot) ->
+    <<"Start every server. A new server has no configuration and waits.">>;
+describe_op(form) ->
+    <<"A process collects the identity of each founder, stores the configuration on each founder, and asks the first "
+        "founder to campaign.">>;
+describe_op({value, First}) ->
+    io_lib:format("A new client submits one value to the cluster. The client asks server ~b first.", [First]);
+describe_op({query, First}) ->
+    io_lib:format("A new client reads the decided log with a consistent query. The client asks server ~b first.", [First]);
+describe_op({isolate, I}) ->
+    io_lib:format("Cut server ~b off from every other server, in both directions.", [I]);
+describe_op(heal) ->
+    <<"Remove every cut between servers.">>;
+describe_op({crash, I}) ->
+    io_lib:format("Kill every process on the node of server ~b. The disk keeps what was synced.", [I]);
+describe_op({restart, I}) ->
+    io_lib:format("Start server ~b again if it does not run.", [I]);
+describe_op({upgrade, I}) ->
+    io_lib:format("Restart server ~b with the next range of message versions.", [I]);
+describe_op({rollback, I}) ->
+    io_lib:format("Restart server ~b with the previous range of message versions.", [I]);
+describe_op({close_gate, I}) ->
+    io_lib:format("Close the gate of server ~b.", [I]);
+describe_op(open_gates) ->
+    <<"Open the gate of every server.">>;
+describe_op({activate, I}) ->
+    io_lib:format("A client activates server ~b, if server ~b is passive.", [I, I]);
+describe_op({elect, I}) ->
+    io_lib:format("Tell server ~b to campaign now, without waiting for an election timeout.", [I]);
+describe_op({reconfigure, K}) ->
+    io_lib:format("A new client asks the leader to change to configuration ~b of the fixed list.", [K]);
+describe_op({split, I, J}) ->
+    io_lib:format("Cut servers ~b and ~b off from the other servers. The two servers can still reach each other.", [I, J]);
+describe_op({rumour, I}) ->
+    io_lib:format("Deliver an old message to server ~b: a learned message of the latest decided values, or a replace "
+        "request of a member that no longer runs.", [I]).
 
 %% Returns the servers in index order, then the operation processes in order
 %% of age. A restarted server is a child of the operation process that

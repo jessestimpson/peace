@@ -7,7 +7,7 @@
 
 -include_lib("eunit/include/eunit.hrl").
 
--export([opts/2]).
+-export([opts/2, happy_path/1]).
 
 %% The limit for one test, in seconds. The longest test takes about 520
 %% seconds alone on an idle machine. A test takes longer when other tests
@@ -37,6 +37,20 @@ opts(Seed, Config) ->
 
 calm(Seed, Config) ->
     (opts(Seed, Config#{faults => false, converge => true}))#{net => true}.
+
+%% The options for a short run with no faults, in which the operations do not
+%% overlap. The run has 5 operations: `boot', `form' and 3 client operations.
+%%
+%% With `op_p' 0.0 the driver injects an operation only when no process is
+%% runnable. An operation therefore starts after the processes of the
+%% previous operation have finished or wait for a timer. With `quiet_p' 0.0
+%% the driver injects the next operation at that moment, and does not let
+%% time pass first. The cluster then forms and elects a leader before the
+%% first client operation starts.
+%%
+%% A reader uses this run to follow one request at a time through peace.
+happy_path(Seed) ->
+    (calm(Seed, #{workload => happy_path}))#{max_ops => 5, op_p => 0.0, quiet_p => 0.0}.
 
 %% The options for a run with the write-ahead log backend on the simulated
 %% disk of eta.
@@ -80,6 +94,24 @@ calm_cluster_converges_test_() ->
         sweep(lists:seq(1, 20), fun(Seed) -> calm(Seed, #{}) end),
         #{acknowledged := Acked, runs := 20} = Stats = peace_dst:stats(),
         ?assert(Acked >= 20 * 40, Stats)
+    end}.
+
+%% The happy path passes. No client retries a request in any run, so each
+%% client operation found a leader that answered it.
+happy_path_test_() ->
+    {timeout, ?TIMEOUT, fun() ->
+        ok = peace_dst:reset_stats(),
+        lists:foreach(
+            fun(Seed) ->
+                Result = run(happy_path(Seed)),
+                ?assertEqual(ok, maps:get(outcome, Result), {seed, Seed, eta_run:summary(Result)}),
+                ?assertEqual(ok, eta_run:audit(Result), {seed, Seed, eta_run:summary(Result)}),
+                ?assertEqual(5, maps:get(ops, Result), {seed, Seed})
+            end,
+            lists:seq(1, 20)
+        ),
+        #{runs := 20} = Stats = peace_dst:stats(),
+        ?assertEqual(0, maps:get(retries, Stats, 0), Stats)
     end}.
 
 %% This test runs with majority quorums and these faults: message loss,
