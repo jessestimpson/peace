@@ -11,7 +11,7 @@
 -include("peace_eta.hrl").
 -include("peace_msg.hrl").
 
--export([value/5, pipeline/3, query/3, reconfigure/5, restart/1, deliver/6, form/3, form/4, activate/1]).
+-export([value/5, lost_reply/5, pipeline/3, query/3, reconfigure/5, restart/1, deliver/6, form/3, form/4, activate/1]).
 
 %% The number of values that a client of `pipeline/3' submits, and the time
 %% that the client waits for the replies.
@@ -21,6 +21,13 @@
 -define(CALL_TIMEOUT_MS, 200).
 -define(RETRY_AFTER_MS, 60).
 -define(ATTEMPTS, 4).
+
+%% The call timeout and the retry delay of the client of `lost_reply/5'. A
+%% decision takes no simulated time in a run without network delays, so a
+%% short timeout is enough. The short times keep the run short: the servers
+%% send a heartbeat every 10 ms while the client waits.
+-define(LOST_REPLY_TIMEOUT_MS, 20).
+-define(LOST_REPLY_RETRY_MS, 0).
 
 %% The timeout of a call of `form/3', and the time between two attempts.
 -define(FORM_TIMEOUT_MS, 25).
@@ -38,19 +45,29 @@
 %%     mistake that sessions prevent.
 %%   - `none' stops.
 value(Tab, N, Servers, Op, Retry) ->
+    value(Tab, N, Servers, Op, Retry, ?CALL_TIMEOUT_MS, ?RETRY_AFTER_MS).
+
+value(Tab, N, Servers, Op, Retry, Timeout, RetryMs) ->
     ?ETA_LABEL({client, N}),
     true = ets:insert(Tab, {{op, Op}, invoked}),
     ok = history(Tab, {invoke, N, {append, Op}}),
     Opts =
         case Retry of
-            session -> #{timeout => ?CALL_TIMEOUT_MS, session => {N, 1}};
-            _ -> #{timeout => ?CALL_TIMEOUT_MS}
+            session -> #{timeout => Timeout, session => {N, 1}};
+            _ -> #{timeout => Timeout}
         end,
-    Result = submit(fun() -> peace:propose(Servers, {put, Op}, Opts) end, ?ATTEMPTS, Retry =/= none),
+    Result = submit(fun() -> peace:propose(Servers, {put, Op}, Opts) end, ?ATTEMPTS, Retry =/= none, RetryMs),
     _ = ?ETA_LOG({client, N, Op, Result}),
     true = ets:insert(Tab, {{op, Op}, Result}),
     ok = history(Tab, {return, N, Result}),
     ok.
+
+%% Submits one value, as `value/5' does, and drops the first reply that the
+%% first server of `Servers' sends to this client. The call then times out,
+%% and the client retries as `Retry' selects.
+lost_reply(Tab, N, [First | _] = Servers, Op, Retry) ->
+    ok = eta_net:drop_next(First, self(), 1),
+    value(Tab, N, Servers, Op, Retry, ?LOST_REPLY_TIMEOUT_MS, ?LOST_REPLY_RETRY_MS).
 
 %% Submits three values through one session process and records the result
 %% of each value. The three values are undecided at the same time. The
@@ -177,6 +194,9 @@ restart(Config) ->
 %% have been submitted. Such a request is retried only if `Again' is true.
 %% Otherwise the client stops and reports the outcome as unknown.
 submit(Fun, Attempts, Again) ->
+    submit(Fun, Attempts, Again, ?RETRY_AFTER_MS).
+
+submit(Fun, Attempts, Again, RetryMs) ->
     case Fun() of
         {ok, Reply, _Leader} ->
             {ok, Reply};
@@ -185,16 +205,16 @@ submit(Fun, Attempts, Again) ->
         ->
             _ = Reason =:= overloaded andalso peace_dst:bump(overloaded),
             ok = peace_dst:bump(retries),
-            timer:sleep(?RETRY_AFTER_MS),
-            submit(Fun, Attempts - 1, Again);
+            timer:sleep(RetryMs),
+            submit(Fun, Attempts - 1, Again, RetryMs);
         {error, Reason} when
             Reason =:= no_leader; Reason =:= noproc; Reason =:= too_many_redirects; Reason =:= overloaded
         ->
             {rejected, Reason};
         _Unknown when Again, Attempts > 1 ->
             ok = peace_dst:bump(retries),
-            timer:sleep(?RETRY_AFTER_MS),
-            submit(Fun, Attempts - 1, Again);
+            timer:sleep(RetryMs),
+            submit(Fun, Attempts - 1, Again, RetryMs);
         Other ->
             {unknown, Other}
     end.

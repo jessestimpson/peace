@@ -609,6 +609,7 @@ Workloads:
 | Workload | What it does |
 |---|---|
 | Happy path | 5 operations with no faults: start, form, and 3 client requests. The driver starts an operation only when no process is runnable, so the operations do not overlap. 20 runs. No client retries a request in any run. Use the run to follow one request through peace. |
+| Lost reply | 3 operations with no random faults: start, form, and 1 client request to server 1. The network drops the first reply from server 1 to the client, so the client retries once. With a session the run passes. With the planted bug `bare_retries` the client retries without a session, and `applied_once` fails. 20 runs of each. Use the two runs to compare a healthy run with a violation. |
 | Faults | Servers are disconnected, killed, and restarted from their disks |
 | Churn | Forced elections, two-server partitions, and delayed `learned` messages |
 | Membership | The cluster moves between five configurations of five servers |
@@ -956,3 +957,49 @@ work required.
     value mapping, recovery, and the hybrids of §7.4) allow any proposer to
     decide a value in one round trip without a leader. peace uses a leader
     for this (§3.6).
+
+## Viewing a simulation run
+
+[eta_explore](https://github.com/jessestimpson/eta/blob/main/docs/08-inspecting-a-run.md)
+writes a simulation run to an HTML file. The page shows each message, log
+line, timer and state change of the run, with the source line that caused
+it. The lost-reply workload gives two short runs that differ at one retry:
+
+| Run | Outcome | Rows |
+|---|---|---|
+| Healthy: the client retries with a session | `ok` | 272 |
+| Planted bug `bare_retries`: the client retries without a session | `applied_once` fails on server 1 | 248 |
+
+To write both pages, run the following in `rebar3 as dst shell`:
+
+```erlang
+Healthy = peace_dst_tests:lost_reply(1, correct),
+Bug = peace_dst_tests:lost_reply(1, bare_retries),
+#{outcome := ok, trace := HealthyTrace} = eta_run:run(peace_dst, Healthy),
+{ok, HealthyRec} = eta_explore:record(peace_dst, HealthyTrace, Healthy),
+ok = eta_explore:write("lost_reply_healthy.html", HealthyRec),
+#{outcome := {violation, Violation}, trace := BugTrace} = eta_run:run(peace_dst, Bug),
+{ok, BugRec} = eta_explore:record(peace_dst, BugTrace, Bug),
+ok = eta_explore:write("lost_reply_bare_retries.html", BugRec),
+Violation.
+```
+
+To compare the two pages:
+
+1. Open the Fields menu and show only `core.commit_index` and
+   `core.machine_state`. The page saves the choice in the browser.
+2. Find the reply from server 1 to the client that the network drops, and
+   the client's retry after it.
+3. In both runs, the retry is decided at index 2, so `commit_index` reaches
+   2 on server 1.
+4. In the healthy run, the retry carries the client's session. Server 1
+   sends the stored reply of index 1, and `machine_state` holds the value
+   once.
+5. In the bug run, the retry has no session. Server 1 applies the value
+   again, `machine_state` holds it at index 1 and at index 2, and the last
+   row shows the violation of `applied_once`.
+
+`peace_dst_tests:happy_path/1` gives the options of a run with no faults
+and 3 client requests, and another seed gives another run. A run with
+random faults has about 900 rows or more, which is too many to read in
+order.

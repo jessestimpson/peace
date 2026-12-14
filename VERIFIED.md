@@ -173,7 +173,7 @@ Bounds of the protocol model:
 
 | Id | Property | Method | Bound |
 |---|---|---|---|
-| `S1` | No machine applies a value of a session twice, regardless of how many indexes hold the value because of client retries (`applied_once`). | `SIM` | Every run. Clients retry with sessions in every workload. |
+| `S1` | No machine applies a value of a session twice, regardless of how many indexes hold the value because of client retries (`applied_once`). | `SIM` | Every run. Clients retry with sessions in every workload. In the lost reply workload (`lost_reply_test_`), the network drops one reply in each of 20 runs, and each run has exactly 1 retry. |
 | `S2` | Every machine applies the values of one session process in the order in which the client submitted them, with no value left out (`session_order`). | `SIM` | The three workloads with session processes: faults, faults with `max_pending` of 2, and churn. |
 | `S3` | The session rules handle values decided out of order, and copies inside and outside the reply window. | `UNIT` | |
 
@@ -251,7 +251,7 @@ model is one incarnation of a server.
 ## Simulation workloads
 
 The entries with the method `SIM` and the bound "every run" refer to these
-workloads of [dst/peace_dst.erl](dst/peace_dst.erl): happy path, faults, churn,
+workloads of [dst/peace_dst.erl](dst/peace_dst.erl): happy path, lost reply, faults, churn,
 membership, dets, write-ahead log, storage loss, gates, passive servers,
 formation with a machine state, and upgrade. [README.md](README.md),
 "Deterministic simulation", describes each one.

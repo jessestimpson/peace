@@ -442,6 +442,10 @@ init(_Seed, Config) ->
                 _ -> maps:get(retry, Config, session)
             end,
         converge => maps:get(converge, Config, false),
+        %% `lost_reply' runs one client whose first reply is lost. See
+        %% `peace_dst_tests:lost_reply/2'. Other values select the random
+        %% workload.
+        workload => maps:get(workload, Config, random),
         %% A table that receives the client history when the run ends, or
         %% `undefined'. See `peace_dst_history'.
         history => maps:get(history, Config, undefined),
@@ -470,12 +474,33 @@ describe(Config = #{workload := happy_path}) ->
         title => <<"Happy path">>,
         text =>
             <<
-                "Three servers start, form a cluster and elect a leader. Then three clients run one after "
-                "another. Each client submits one value or reads the decided log. An operation starts only "
-                "when no process is runnable, so the operations do not overlap. The network drops and delays "
-                "nothing, and no server fails. The harness checks its invariants after every step. At the end "
-                "the harness checks that every server has applied the same values."
+                "3 servers form a cluster and elect a leader. 3 clients then run one at a time. Each "
+                "client submits a value or reads the decided log. Operations do not overlap. No network "
+                "faults, no server failures. Invariants are checked after every step. At the end, every "
+                "server must have applied the same values."
             >>,
+        facts => facts(Config)
+    };
+describe(Config = #{workload := lost_reply}) ->
+    Retry =
+        case maps:get(mode, Config, correct) of
+            bare_retries ->
+                <<
+                    "The client retries without a session, so the leader applies the value a second time. "
+                    "Planted bug: bare_retries. Expect applied_once to fail."
+                >>;
+            _ ->
+                <<"The client retries under its session, so the leader answers the retry without applying the value again.">>
+        end,
+    #{
+        title => <<"Lost reply">>,
+        text => <<
+            "3 servers form a cluster and elect a leader. One client submits one value to server 1. "
+            "The network drops the first reply from server 1 to the client, so the call times out "
+            "and the client retries. ",
+            Retry/binary,
+            " Invariants are checked after every step."
+        >>,
         facts => facts(Config)
     };
 describe(Config) ->
@@ -486,22 +511,22 @@ describe(Config) ->
         facts => facts(Config)
     }.
 
-title(correct) -> <<"Simulation of peace">>;
+title(correct) -> <<"peace simulation">>;
 title(Mode) -> <<"Planted bug: ", (atom_to_binary(Mode))/binary>>.
 
 sentences(Config) ->
     N = maps:get(servers, Config, 3),
     [
-        iolist_to_binary(io_lib:format("~b servers start and form a cluster. Clients submit values and read the decided log.", [N])),
-        flag(Config, faults, true, <<"The harness also cuts servers off, heals the cuts, and kills and restarts servers.">>),
-        flag(Config, churn, false, <<"Churn forces elections, splits the cluster in two, and delivers old learned messages.">>),
-        flag(Config, reconfigure, false, <<"Clients ask the leader to change to other configurations of members.">>),
-        flag(Config, storage_loss, false, <<"A restarted server loses its disk and asks to replace the member that it was.">>),
-        flag(Config, gates, false, <<"The harness closes and opens the gates of servers.">>),
-        flag(Config, passive, false, <<"A restarted server is passive until a client activates it.">>),
-        flag(Config, upgrade, false, <<"The harness restarts servers with a later or an earlier range of message versions.">>),
+        iolist_to_binary(io_lib:format("~b servers form a cluster. Clients submit values and read the decided log.", [N])),
+        flag(Config, faults, true, <<"Faults: partitions, heals, crashes and restarts.">>),
+        flag(Config, churn, false, <<"Churn: forced elections, split clusters, stale learned messages.">>),
+        flag(Config, reconfigure, false, <<"Clients request membership changes.">>),
+        flag(Config, storage_loss, false, <<"A restarted server can lose its disk and replace its old member.">>),
+        flag(Config, gates, false, <<"Server gates open and close.">>),
+        flag(Config, passive, false, <<"A restarted server stays passive until a client activates it.">>),
+        flag(Config, upgrade, false, <<"Servers restart with newer or older message versions.">>),
         mode_sentence(maps:get(mode, Config, correct)),
-        <<"The harness checks its invariants after every step.">>
+        <<"Invariants are checked after every step.">>
     ].
 
 flag(Config, Key, Default, Sentence) ->
@@ -513,8 +538,7 @@ flag(Config, Key, Default, Sentence) ->
 mode_sentence(correct) ->
     <<>>;
 mode_sentence(Mode) ->
-    <<"The run has the planted bug ", (atom_to_binary(Mode))/binary,
-        ", which the module doc of peace_dst describes. An invariant is expected to fail.">>.
+    <<"Planted bug: ", (atom_to_binary(Mode))/binary, " (see peace_dst). Expect an invariant to fail.">>.
 
 facts(Config) ->
     maps:merge(
@@ -525,41 +549,41 @@ facts(Config) ->
 %% Describes one operation for a page of `eta_explore'. A server is named by
 %% its index, as in the operation.
 describe_op(boot) ->
-    <<"Start every server. A new server has no configuration and waits.">>;
+    <<"Start all servers (unconfigured)">>;
 describe_op(form) ->
-    <<"A process collects the identity of each founder, stores the configuration on each founder, and asks the first "
-        "founder to campaign.">>;
+    <<"Form the cluster: store the configuration on each founder, then start a campaign on the first founder">>;
 describe_op({value, First}) ->
-    io_lib:format("A new client submits one value to the cluster. The client asks server ~b first.", [First]);
+    io_lib:format("New client submits a value (contacts server ~b first)", [First]);
+describe_op({lost_reply, First}) ->
+    io_lib:format("New client submits a value to server ~b. The first reply from server ~b to the client is lost", [First, First]);
 describe_op({query, First}) ->
-    io_lib:format("A new client reads the decided log with a consistent query. The client asks server ~b first.", [First]);
+    io_lib:format("New client reads the decided log with a consistent query (contacts server ~b first)", [First]);
 describe_op({isolate, I}) ->
-    io_lib:format("Cut server ~b off from every other server, in both directions.", [I]);
+    io_lib:format("Isolate server ~b from all other servers", [I]);
 describe_op(heal) ->
-    <<"Remove every cut between servers.">>;
+    <<"Heal all partitions">>;
 describe_op({crash, I}) ->
-    io_lib:format("Kill every process on the node of server ~b. The disk keeps what was synced.", [I]);
+    io_lib:format("Crash server ~b (unsynced writes are lost)", [I]);
 describe_op({restart, I}) ->
-    io_lib:format("Start server ~b again if it does not run.", [I]);
+    io_lib:format("Restart server ~b if it is down", [I]);
 describe_op({upgrade, I}) ->
-    io_lib:format("Restart server ~b with the next range of message versions.", [I]);
+    io_lib:format("Restart server ~b with the next message version range", [I]);
 describe_op({rollback, I}) ->
-    io_lib:format("Restart server ~b with the previous range of message versions.", [I]);
+    io_lib:format("Restart server ~b with the previous message version range", [I]);
 describe_op({close_gate, I}) ->
-    io_lib:format("Close the gate of server ~b.", [I]);
+    io_lib:format("Close the gate of server ~b", [I]);
 describe_op(open_gates) ->
-    <<"Open the gate of every server.">>;
+    <<"Open all gates">>;
 describe_op({activate, I}) ->
-    io_lib:format("A client activates server ~b, if server ~b is passive.", [I, I]);
+    io_lib:format("Activate server ~b if it is passive", [I]);
 describe_op({elect, I}) ->
-    io_lib:format("Tell server ~b to campaign now, without waiting for an election timeout.", [I]);
+    io_lib:format("Start a campaign on server ~b now", [I]);
 describe_op({reconfigure, K}) ->
-    io_lib:format("A new client asks the leader to change to configuration ~b of the fixed list.", [K]);
+    io_lib:format("New client requests configuration ~b", [K]);
 describe_op({split, I, J}) ->
-    io_lib:format("Cut servers ~b and ~b off from the other servers. The two servers can still reach each other.", [I, J]);
+    io_lib:format("Partition servers ~b and ~b from the rest", [I, J]);
 describe_op({rumour, I}) ->
-    io_lib:format("Deliver an old message to server ~b: a learned message of the latest decided values, or a replace "
-        "request of a member that no longer runs.", [I]).
+    io_lib:format("Deliver a stale message to server ~b (old learned values or replace request)", [I]).
 
 %% Returns the servers in index order, then the operation processes in order
 %% of age. A restarted server is a child of the operation process that
@@ -576,6 +600,8 @@ generate(#{booted := false}, Rand) ->
     {boot, Rand};
 generate(#{formed := false}, Rand) ->
     {form, Rand};
+generate(#{workload := lost_reply}, Rand) ->
+    {{lost_reply, 1}, Rand};
 generate(S = #{upgrade := true, n := N}, Rand0) ->
     %% A run with `upgrade' makes two more random draws per operation, in
     %% this clause only.
@@ -665,6 +691,10 @@ execute({value, First}, S = #{tab := Tab, ids := Ids, clients := C0}) ->
         Retry ->
             spawn_op(clients, fun() -> peace_dst_client:value(Tab, C, Servers, C, Retry) end, S#{clients := C})
     end;
+execute({lost_reply, First}, S = #{tab := Tab, ids := Ids, clients := C0, retry := Retry}) ->
+    C = C0 + 1,
+    Servers = rotate(First, Ids),
+    spawn_op(clients, fun() -> peace_dst_client:lost_reply(Tab, C, Servers, C, Retry) end, S#{clients := C});
 execute({query, First}, S = #{tab := Tab, ids := Ids, clients := C0}) ->
     C = C0 + 1,
     Servers = rotate(First, Ids),

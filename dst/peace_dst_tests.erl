@@ -7,7 +7,7 @@
 
 -include_lib("eunit/include/eunit.hrl").
 
--export([opts/2, happy_path/1]).
+-export([opts/2, happy_path/1, lost_reply/2]).
 
 %% The limit for one test, in seconds. The longest test takes about 520
 %% seconds alone on an idle machine. A test takes longer when other tests
@@ -51,6 +51,18 @@ calm(Seed, Config) ->
 %% A reader uses this run to follow one request at a time through peace.
 happy_path(Seed) ->
     (calm(Seed, #{workload => happy_path}))#{max_ops => 5, op_p => 0.0, quiet_p => 0.0}.
+
+%% The options for a run of one client whose first reply is lost. The run
+%% has 3 operations: `boot', `form' and `{lost_reply, 1}'. The network has
+%% no random faults. The only fault is the dropped reply.
+%%
+%% `Mode' is `correct' or `bare_retries'. With `correct' the client retries
+%% under its session, and the run passes. With `bare_retries' the client
+%% retries without a session, and `applied_once' fails.
+%%
+%% A reader uses the two runs to compare a healthy run with a violation.
+lost_reply(Seed, Mode) ->
+    (calm(Seed, #{workload => lost_reply, mode => Mode}))#{max_ops => 3, op_p => 0.0, quiet_p => 0.0}.
 
 %% The options for a run with the write-ahead log backend on the simulated
 %% disk of eta.
@@ -112,6 +124,26 @@ happy_path_test_() ->
         ),
         #{runs := 20} = Stats = peace_dst:stats(),
         ?assertEqual(0, maps:get(retries, Stats, 0), Stats)
+    end}.
+
+%% The lost-reply workload. The network drops the first reply to the client,
+%% and the client retries once. With a session the run passes. Without a
+%% session the leader applies the value twice, and `applied_once' fails.
+lost_reply_test_() ->
+    {timeout, ?TIMEOUT, fun() ->
+        ok = peace_dst:reset_stats(),
+        lists:foreach(
+            fun(Seed) ->
+                Healthy = run(lost_reply(Seed, correct)),
+                ?assertEqual(ok, maps:get(outcome, Healthy), {seed, Seed, eta_run:summary(Healthy)}),
+                ?assertEqual(3, maps:get(ops, Healthy), {seed, Seed}),
+                Bug = run(lost_reply(Seed, bare_retries)),
+                ?assertMatch({violation, #{property := applied_once}}, maps:get(outcome, Bug), {seed, Seed})
+            end,
+            lists:seq(1, 20)
+        ),
+        #{runs := 40} = Stats = peace_dst:stats(),
+        ?assertEqual(40, maps:get(retries, Stats, 0), Stats)
     end}.
 
 %% This test runs with majority quorums and these faults: message loss,
