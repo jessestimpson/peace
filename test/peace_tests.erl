@@ -9,6 +9,7 @@
 peace_test_() ->
     {foreach, fun setup/0, fun teardown/1, [
         fun values_and_queries/1,
+        fun unreachable_servers_are_passed_over/1,
         fun leader_failover/1,
         fun flexible_quorum_survives_what_majority_cannot/1,
         fun durable_restart/1,
@@ -453,6 +454,36 @@ change_members(Ids0) ->
                 _ -> retry
             end
         end)
+    end).
+
+%% A list of servers can start with a server on a node to which this node
+%% cannot connect, for example a node that has stopped. The request is not
+%% sent to that server, and goes to the next server of the list. A list
+%% with only such servers gives `{error, nodedown}': the request was not
+%% submitted.
+unreachable_servers_are_passed_over(Ids0) ->
+    [A, B, C, D | _] = Ids0,
+    Ids = [A, B, C],
+    Down = {peace_down, 'peace_down@nohost'},
+    ?_test(begin
+        {ok, Ids, []} = peace:start_cluster(Ids, ?TEST_MACHINE, ?FAST),
+        Leader = await_leader(Ids),
+        {ok, ok, Leader} = peace:propose([Down | Ids], {put, a, 1}),
+        {ok, 1, Leader} = peace:propose([Down, Down | Ids], {get, a}),
+        {ok, #{a := 1}, Leader} = peace:consistent_query([Down | Ids], fun(#{kv := KV}) -> KV end),
+        %% A change of the members also passes over the server.
+        ok = peace:start_server((fast())#{id => D, machine => ?TEST_MACHINE}),
+        New = lists:sort([D | Ids]),
+        {ok, ok, _} = peace:change_members([Down | Ids], New, majority),
+        NewLeader = await_leader(New),
+        {ok, New, NewLeader} = peace:members(NewLeader),
+        %% Without a server that can be reached, the request is not
+        %% submitted. The error of the last server of the list is returned.
+        ?assertEqual({error, nodedown}, peace:propose(Down, {put, b, 2})),
+        ?assertEqual({error, nodedown}, peace:propose([Down, Down], {put, b, 2})),
+        ?assertEqual({error, noproc}, peace:propose([Down, {peace_missing, node()}], {put, b, 2})),
+        ?assertEqual({error, nodedown}, peace:consistent_query([Down], fun(State) -> State end)),
+        {ok, undefined, NewLeader} = peace:propose(New, {get, b})
     end).
 
 machine_effects(Ids0) ->

@@ -556,6 +556,13 @@ propose(ServerOrServers, Value) ->
 %% If `ServerOrServers' is one server, the value is sent to that server and
 %% the request follows redirects to the leader. If `ServerOrServers' is a
 %% list, the servers are tried in order until one server knows a leader.
+%% A server that is not running, a server that knows no leader, and a
+%% server on a node to which this node cannot connect are passed over. The
+%% connection to the node of a server is made before the request is sent,
+%% so a request to a server whose node cannot be connected is never sent.
+%% The attempt to connect can last up to the `net_setuptime' of the
+%% `kernel' application (default 7 seconds), and `Timeout' does not limit
+%% it.
 %%
 %% The return values are:
 %%
@@ -565,9 +572,10 @@ propose(ServerOrServers, Value) ->
 %% <li>`{timeout, Server}', `{error, leadership_lost}' and
 %%   `{error, {server_down, Reason}}': the outcome is unknown. The value may
 %%   be applied later, or never.</li>
-%% <li>`{error, no_leader}', `{error, noproc}',
+%% <li>`{error, no_leader}', `{error, noproc}', `{error, nodedown}',
 %%   `{error, too_many_redirects}' and `{error, overloaded}': the value was
-%%   not submitted. `overloaded' means that the leader holds `max_pending'
+%%   not submitted. `nodedown' means that this node could not connect to
+%%   the node of the last server of the list. `overloaded' means that the leader holds `max_pending'
 %%   undecided values, or more than `max_mailbox' client requests. The
 %%   caller can submit the value again later. A caller that submits the
 %%   value again must first wait for a random time. Callers that submit
@@ -858,13 +866,23 @@ leader_call(ServerOrServers, Request, Timeout) ->
 %%   - If a server names a leader, the request is sent to that leader next.
 %%   - If a server knows no leader, or is not running, the request is sent
 %%     to the next server in the list.
+%%   - If this node cannot connect to the node of a server, the request is
+%%     not sent to that server, and is sent to the next server in the list.
 %%   - If the outcome of an answer is unknown, this function stops and
 %%     returns the answer. The caller decides whether to retry.
 leader_call_in_order([], _Request, _Timeout, _Hops, LastError) ->
     {error, LastError};
 leader_call_in_order(_Servers, _Request, _Timeout, 0, _LastError) ->
     {error, too_many_redirects};
-leader_call_in_order([Server | Rest], Request, Timeout, Hops, _LastError) ->
+leader_call_in_order([Server | Rest], Request, Timeout, Hops, LastError) ->
+    case is_connected(Server) of
+        true ->
+            leader_call_answer(Server, Rest, Request, Timeout, Hops, LastError);
+        false ->
+            leader_call_in_order(Rest, Request, Timeout, Hops, nodedown)
+    end.
+
+leader_call_answer(Server, Rest, Request, Timeout, Hops, _LastError) ->
     case server_call(Server, Request, Timeout) of
         {error, {not_leader, undefined}} ->
             leader_call_in_order(Rest, Request, Timeout, Hops, no_leader);
@@ -876,6 +894,18 @@ leader_call_in_order([Server | Rest], Request, Timeout, Hops, _LastError) ->
         Answer ->
             Answer
     end.
+
+%% Whether this node is connected to the node of `Server', after an attempt
+%% to connect. A call to a node without a connection exits with
+%% `{nodedown, Node}' both when the connection cannot be made and when the
+%% connection is lost after the request was sent. The attempt before the
+%% call separates the two cases: a request to a server whose node cannot be
+%% connected is never sent. `net_kernel:connect_node/1' returns `ignored'
+%% on a node without distribution.
+is_connected({_Name, Node}) when Node =:= node() ->
+    true;
+is_connected({_Name, Node}) ->
+    lists:member(Node, nodes()) orelse net_kernel:connect_node(Node) =:= true.
 
 server_call(Server, Request, Timeout) ->
     try
