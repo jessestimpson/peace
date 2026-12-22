@@ -149,6 +149,7 @@ Bounds of the protocol model:
 | `K5` | When a client receives `{ok, Index}`, the value of that client is decided at that index (`acknowledged_is_decided`). | `SIM` | The same. |
 | `K6` | At the end of a run in which the faults stop, every server has applied the same indexes and has the same machine state, and at least one value was acknowledged. | `SIM` | Runs with `converge` on. |
 | `K7` | A leader that learns a value at an index where the leader has not proposed steps down. | `UNIT` | `deposed_leader_steps_down_on_unproposed_index_test`, a replay of the counterexample of TLC. |
+| `K8` | A new leader applies the decided entries that the promises report when it is elected, also if it has no index left to decide. | `UNIT`, `SIM` | `new_leader_applies_reported_decisions_test`. `SIM`: `K6`, in the runs with `converge` on. |
 
 ### Durability
 

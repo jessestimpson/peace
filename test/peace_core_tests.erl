@@ -418,6 +418,18 @@ lagging_follower_is_sent_a_snapshot_test() ->
     ?assertEqual(kv(a, S2), kv(c, S2)),
     ?assertMatch(#{snapshot := {_, _}}, stored(c, S2)).
 
+%% A promise reports an entry that is decided and that the candidate does not
+%% know to be decided. No entry is left to decide. The new leader applies the
+%% entry when it is elected, and does not wait for a later value.
+new_leader_applies_reported_decisions_test() ->
+    S1 = run(ev(a, {value, c1, {put, k, 1}}, run(ev(a, force_election, new([a, b, c], majority))))),
+    S2 = run(ev(a, heartbeat_timeout, block([{a, c}, {c, a}], S1))),
+    ?assertEqual([1, 1, 0], [commit(I, S2) || I <- [a, b, c]]),
+    S3 = run(ev(c, force_election, block([{a, b}, {b, a}, {a, c}, {c, a}], S2))),
+    ?assertEqual(leader, role(c, S3)),
+    ?assertEqual(1, commit(c, S3)),
+    ?assertEqual(#{k => 1}, kv(c, S3)).
+
 %% This test runs the counterexample of formal/FPaxosNoSnapshotGuard.cfg
 %% against the code.
 %%

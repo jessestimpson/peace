@@ -1169,6 +1169,10 @@ reported_configs(_Core) ->
 
 %% TLA+ Propose for every index that a promise mentioned, and CatchUp for
 %% the indexes that were reported as decided.
+%%
+%% The leader applies the indexes that were reported as decided before it
+%% calls `decide/1'. `decide/1' applies entries only if it decides an index,
+%% and there may be no index left to decide.
 lead(Core0 = #core{id = Id, epoch = Epoch, log = Log}, Effects) ->
     From = first_recovered_index(Core0),
     Best = keep_best(reports_from(From, Core0), From, #{}),
@@ -1188,9 +1192,10 @@ lead(Core0 = #core{id = Id, epoch = Epoch, log = Log}, Effects) ->
         lease = peace_core_lease:forget_echoes(Core0#core.lease),
         barrier = Last
     }),
-    {Core, Decided} = decide(Elected),
+    {Learned, Applied} = peace_core_learner:advance(Elected),
+    {Core, Decided} = decide(Learned),
     Timers = [{timer, election, reset}, {timer, heartbeat, reset}],
-    Lead = persist_entries(lists:reverse(Changed)) ++ Enter ++ Decided ++ Timers,
+    Lead = persist_entries(lists:reverse(Changed)) ++ Enter ++ Applied ++ Decided ++ Timers,
     {Core, Effects ++ Lead ++ broadcast(Core, [])}.
 
 %% The entries of the candidate itself are read now, not at the time the
