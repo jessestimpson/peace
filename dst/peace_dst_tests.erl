@@ -7,7 +7,7 @@
 
 -include_lib("eunit/include/eunit.hrl").
 
--export([opts/2, happy_path/1, lost_reply/2]).
+-export([opts/2, calm/2, wal/2, happy_path/1, lost_reply/2]).
 
 %% The limit for one test, in seconds. The longest test takes about 520
 %% seconds alone on an idle machine. A test takes longer when other tests
