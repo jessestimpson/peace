@@ -1,0 +1,94 @@
+name: Nightly sweep
+
+# The simulation runs each night on seeds that no earlier night used, and
+# each failure is reported in an issue. A schedule uses the workflow file of
+# the default branch.
+on:
+  schedule:
+    - cron: "17 7 * * *"
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: The time of the sweep in minutes, at most 300
+        default: "180"
+      workload:
+        description: The name of one workload of dst/peace_dst_sweep.erl, or all
+        default: all
+
+concurrency:
+  group: ${{ github.workflow }}
+
+permissions:
+  contents: read
+
+env:
+  OTP_VERSION: "28.3"
+  REBAR3_VERSION: "3.24.0"
+
+jobs:
+  sweep:
+    name: Sweep ${{ matrix.shard }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      matrix:
+        # The option --shards of the job `report' is the number of shards.
+        shard: [0, 1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: ${{ env.OTP_VERSION }}
+          rebar3-version: ${{ env.REBAR3_VERSION }}
+
+      # Each run of the workflow has 100,000 seeds, and each shard has
+      # 25,000 of them. The number of the workflow run starts at 1, so the
+      # seeds are larger than the seeds of the suite.
+      - name: Sweep
+        env:
+          MINUTES: ${{ inputs.minutes || '180' }}
+          WORKLOAD: ${{ inputs.workload || 'all' }}
+          SHARD: ${{ matrix.shard }}
+        run: |
+          dst/sweep.sh -s $((GITHUB_RUN_NUMBER * 100000 + SHARD * 25000)) -n 25000 \
+            -m "$MINUTES" -w "$WORKLOAD" -j "$(nproc)" -o _build/sweep
+
+      - name: Upload the results
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: sweep-${{ matrix.shard }}
+          path: |
+            _build/sweep/summary.json
+            _build/sweep/failures.jsonl
+            _build/sweep/log-*
+
+  report:
+    name: Report failures
+    needs: sweep
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+
+      # A sweep that failed early has no artifact. The script reports a
+      # missing directory.
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: sweep-*
+          path: results
+
+      - name: Report failures
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          mkdir -p results
+          .github/report_sweep.py --results results --shards 4 \
+            --repo "$GITHUB_REPOSITORY" --commit "$GITHUB_SHA" --run-url "$RUN_URL"

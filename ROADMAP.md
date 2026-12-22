@@ -430,6 +430,10 @@ Goal: a published, versioned package.
       deterministic simulation and trace validation on each push.
       `.github/workflows/model.yml` runs the quick TLC configs on each
       change in `formal/`.
+- [x] Run the simulation workloads in CI each night on new seeds, and
+      report failures in issues. `.github/workflows/nightly.yml` runs
+      `dst/sweep.sh`. Done on 2026-12-22.
+- [ ] Run trace validation in CI each night on new seeds.
 - [ ] Run `make ind` and `make tlc-long` in CI on a schedule or when the
       models change.
 - [ ] Pin the eta dependency to a released version.

@@ -2,6 +2,7 @@
 
 [![CI](https://github.com/jessestimpson/peace/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/jessestimpson/peace/actions/workflows/ci.yml)
 [![Model check](https://github.com/jessestimpson/peace/actions/workflows/model.yml/badge.svg?branch=main)](https://github.com/jessestimpson/peace/actions/workflows/model.yml)
+[![Nightly sweep](https://github.com/jessestimpson/peace/actions/workflows/nightly.yml/badge.svg?branch=main)](https://github.com/jessestimpson/peace/actions/workflows/nightly.yml)
 
 peace is an Erlang library for replicated state machines. It implements
 Flexible Paxos.
@@ -871,7 +872,7 @@ safeguard.
 
 ### Continuous integration
 
-GitHub Actions runs two workflows, with Erlang/OTP 28.3 on
+GitHub Actions runs three workflows, with Erlang/OTP 28.3 on
 `ubuntu-latest`.
 
 | Workflow | Job | Command | Runs on |
@@ -882,6 +883,37 @@ GitHub Actions runs two workflows, with Erlang/OTP 28.3 on
 | CI | Trace validation | `dst/run.sh -t -j N` | Each push to `main` and each pull request |
 | [Model check](.github/workflows/model.yml) | TLC | `formal/check_all.sh quick` | Each push to `main` and each pull request that changes a file in `formal/` |
 | Model check | TLC | `formal/check_all.sh long` | A manual start of the workflow with the set `long` |
+| [Nightly sweep](.github/workflows/nightly.yml) | Sweep | `dst/sweep.sh`, for 180 minutes on each of 4 runners | Each night, and a manual start |
+| Nightly sweep | Report failures | `.github/report_sweep.py` | After each sweep |
+
+The nightly sweep runs the simulation workloads on seeds that no earlier
+night used. It checks the invariants of each run. It does not check the
+totals over many runs that the tests of `make dst` check.
+
+The badge "Nightly sweep" at the top of this file shows the result of the
+latest sweep of `main`. The badge shows a failure if a run failed or if the
+sweep did not complete.
+
+The sweep reports failures in issues with the label `nightly`:
+
+- Failures with the same workload and the same check belong to one issue. A
+  later failure adds a comment to the open issue.
+- An issue has the seeds, the commits of peace and eta, the start of the
+  result and the command that repeats the run.
+- The label `nightly: safety` means that an invariant was violated.
+- The label `nightly: convergence` means that the servers did not reach the
+  same state, or that no client received an answer, within the step limit.
+- The label `nightly: broken` means that a run had no usable result or that
+  the sweep did not complete.
+
+To repeat one run:
+
+```
+dst/sweep.sh -w WORKLOAD -s SEED
+```
+
+GitHub disables the schedule of a public repository after 60 days without
+activity in the repository.
 
 The levels that GitHub Actions does not run are:
 

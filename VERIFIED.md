@@ -359,6 +359,10 @@ leader that does not step down.
 | `IND` | `make ind` | about 3 minutes | No. Apalache is not in the repository. | 2026-11-11, [formal/checked_ind.tsv](formal/checked_ind.tsv) |
 | `JEPSEN` | `make jepsen`, `jepsen/soak.sh 24` | minutes per run | No | 2026-11-20, commit `4d31a87` |
 
+GitHub Actions also runs the workloads of `SIM` each night on new seeds, with
+`dst/sweep.sh`. The bounds of the entries in this file do not include those
+runs. A failure is reported in an issue with the label `nightly`.
+
 A TLC result depends only on the model and the config, and not on the
 code. `TRACE` checks the code against the model on each push.
 
