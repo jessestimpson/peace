@@ -117,10 +117,14 @@
     sent_seq = 0 :: non_neg_integer(),
     returned_seq = 0 :: non_neg_integer(),
     inflight = [] :: [{pos_integer(), peace_storage:batch()}],
-    %% The snapshots that were sent to the storage process and that are not
-    %% yet stored, in order. A snapshot has no sequence number. See
+    %% The snapshot that the storage process stores, and the snapshot that
+    %% waits for it, in order. A snapshot has no sequence number. See
     %% `send_write/2'.
     snapshots = [] :: [peace_storage:batch()],
+    %% The snapshot that the last transfer delivered, with the chunks that
+    %% were received, while `peace_core' handles the `install' message. See
+    %% `install_received/3'.
+    received :: undefined | {peace:index(), peace_core:snapshot(), peace_chunks:encoded()},
     %% The `accept' messages that wait for a write. Each element holds the
     %% sequence number of the write and the effects, in order.
     held_accepts = [] :: [{pos_integer(), [peace_core:effect()]}],
@@ -521,6 +525,9 @@ handle_info(#written{writer = Pid, seq = Seq}, State = #state{writer = Writer}) 
 handle_info(#snapshot_written{writer = Pid}, State = #state{writer = Writer, snapshots = [_ | _]})
         when Pid =:= Writer ->
     {noreply, drop_stored_snapshot(State)};
+handle_info(#snapshot_encoded{writer = Pid, index = Index, encoded = Encoded}, State = #state{writer = Writer})
+        when Pid =:= Writer ->
+    {noreply, adopt_encoding(storage, Index, Encoded, State)};
 handle_info(#peace_encoded{index = Index, chunks = Chunks, size = Size, crc = Crc}, State) ->
     {Transfer, Sends} = peace_transfer:encoded(Index, Chunks, Size, Crc, State#state.transfer),
     {noreply, send_transfer_msgs(Sends, State#state{transfer = Transfer})};
@@ -645,15 +652,26 @@ handle_transfer_msg(Peer, Chunk = #chunk{}, State) ->
 handle_transfer_msg(Peer, #request{id = Id, offset = Offset}, State) ->
     {Transfer, Sends} = peace_transfer:request(Peer, Id, Offset, State#state.transfer),
     _ = ?COUNT(chunks_requested),
+    _ = is_last_chunk(Sends) andalso
+        ?COUNT({last_chunks_sent, peace_transfer:source(State#state.transfer)}),
     send_transfer_msgs(Sends, State#state{transfer = Transfer}).
 
+is_last_chunk([{send, _Peer, #chunk{id = {_Index, Size, _Crc}, offset = Offset, bytes = Bytes}}]) ->
+    Offset + byte_size(Bytes) =:= Size;
+is_last_chunk([]) ->
+    false.
+
 %% Gives a snapshot to `peace_core' after the last chunk of the snapshot
-%% arrived.
+%% arrived. `peace_core' answers with a `persist' effect that holds the same
+%% snapshot term, and the write is sent while `handle_event/2' runs.
+%% `send_write/2' then stores the chunks that were received instead of the
+%% term. See "The form of a snapshot" in `peace_storage'.
 install_received(none, _Peer, State) ->
     State;
-install_received(Install = #install{}, Peer, State) ->
+install_received({Install = #install{index = Index, snapshot = Snapshot}, Encoded}, Peer, State) ->
     _ = ?COUNT(snapshots_received),
-    handle_event({msg, Peer, Install}, State).
+    Handled = handle_event({msg, Peer, Install}, State#state{received = {Index, Snapshot, Encoded}}),
+    Handled#state{received = undefined}.
 
 %% A monitored process stopped. If the process encoded a snapshot and the
 %% encoding succeeded, the result arrived before the `DOWN' message.
@@ -1140,11 +1158,17 @@ perform_after_write(Write, Effects, State) ->
 %%   below it. This server did not accept a value at those indexes. After a
 %%   restart, this server asks for those indexes again.</li>
 %% </ul>
-send_write(Write = #{snapshot := Snapshot}, State = #state{writer = Writer}) ->
-    SnapshotOnly = #{snapshot => Snapshot},
-    ok = peace_writer:snapshot(Writer, SnapshotOnly),
-    Snapshots = State#state.snapshots ++ [SnapshotOnly],
-    send_write(maps:remove(snapshot, Write), State#state{snapshots = Snapshots});
+%%
+%% The storage process stores one snapshot at a time. A snapshot that
+%% arrives while a snapshot is stored waits, and a later snapshot replaces
+%% it. At most two snapshots are therefore held for storage, and the
+%% mailbox of the storage process holds at most one. A snapshot that is
+%% replaced is never stored. That is safe for the reasons above: storage
+%% holds the earlier snapshot and every entry until a later snapshot is
+%% stored, and the later snapshot has a higher index.
+send_write(Write = #{snapshot := Snapshot}, State) ->
+    SnapshotOnly = #{snapshot => stored_form(Snapshot, State)},
+    send_write(maps:remove(snapshot, Write), queue_snapshot(SnapshotOnly, State));
 send_write(Write, State) when map_size(Write) =:= 0 ->
     State;
 send_write(Write, State = #state{writer = Writer, sent_seq = LastSeq, inflight = Inflight}) ->
@@ -1213,11 +1237,59 @@ perform_held_accepts([], State) ->
 perform_held_accepts([{_Seq, Accepts} | Rest], State) ->
     perform_held_accepts(Rest, perform_effects(Accepts, State)).
 
-%% The storage process reports that the oldest snapshot is stored. The
-%% storage process stores the snapshots in the order in which they were
-%% sent.
-drop_stored_snapshot(State = #state{snapshots = [_Stored | Later]}) ->
-    State#state{snapshots = Later}.
+%% The storage process reports that the snapshot that it stores is stored.
+%% This function discards the encoding of that snapshot unless a transfer
+%% reads it, and sends the snapshot that waits.
+drop_stored_snapshot(State = #state{snapshots = [_Stored | Waiting], transfer = Transfer}) ->
+    Released = State#state{snapshots = [], transfer = peace_transfer:release(Transfer)},
+    case Waiting of
+        [] ->
+            Released;
+        [Next] ->
+            start_snapshot(Next, Released)
+    end.
+
+%% See `send_write/2'.
+queue_snapshot(SnapshotOnly, State = #state{snapshots = []}) ->
+    start_snapshot(SnapshotOnly, State);
+queue_snapshot(SnapshotOnly, State = #state{snapshots = [Storing]}) ->
+    _ = ?COUNT(snapshots_waited),
+    State#state{snapshots = [Storing, SnapshotOnly]};
+queue_snapshot(SnapshotOnly, State = #state{snapshots = [Storing, _Replaced]}) ->
+    _ = ?COUNT(snapshots_replaced),
+    State#state{snapshots = [Storing, SnapshotOnly]}.
+
+%% Sends a snapshot to the storage process. An encoded snapshot is also
+%% given to the transfers. See "An encoding of the storage process" in
+%% `peace_transfer'.
+start_snapshot(SnapshotOnly = #{snapshot := {Index, Snapshot}}, State) ->
+    #state{writer = Writer, transfer = Transfer} = State,
+    ok = peace_writer:snapshot(Writer, SnapshotOnly, peace_transfer:chunk_bytes(Transfer)),
+    Started = State#state{snapshots = [SnapshotOnly]},
+    case Snapshot of
+        {encoded, _Chunks, _Size, _Crc} ->
+            adopt_encoding(received, Index, Snapshot, Started);
+        _Term ->
+            Started
+    end.
+
+%% A snapshot that the last transfer delivered is stored as the chunks that
+%% were received. See `install_received/3'. The comparison of the two terms
+%% returns at once, because they are the same term.
+stored_form({Index, Snapshot}, #state{received = {Index, Received, Encoded}}) when
+    Snapshot =:= Received
+->
+    _ = ?COUNT(snapshots_stored_as_received),
+    {Index, Encoded};
+stored_form(Snapshot, _State) ->
+    Snapshot.
+
+adopt_encoding(Source, Index, Encoded, State = #state{core = Core, transfer = Transfer}) ->
+    Floor = peace_core:snapshot_index(Core),
+    {Adopted, Sends} = peace_transfer:adopt(Source, Index, Encoded, Floor, Transfer),
+    _ = Adopted =:= Transfer orelse ?COUNT(encodings_adopted),
+    _ = Sends =:= [] orelse ?COUNT(adopted_by_waiting_receiver),
+    send_transfer_msgs(Sends, State#state{transfer = Adopted}).
 
 %% Reduces the effects of a group to fewer effects with the same result.
 %%

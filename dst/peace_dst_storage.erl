@@ -4,7 +4,8 @@
 %%
 %% Args: `#{tab := ets:table()}'. With `amnesia => true' the disk is empty
 %% after a restart. This is the planted bug of the `amnesia' mode of
-%% `peace_dst:init/2'.
+%% `peace_dst:init/2'. With `snapshot_steps => N', a snapshot is stored in
+%% N steps, so that a server takes further snapshots while one is stored.
 %%
 %% With `disk => {Mod, Args}', every write also goes to that backend. A
 %% server that opens its storage receives the state that the backend
@@ -24,6 +25,11 @@
 %% are two steps, so that a run can perform writes and kill the server
 %% between the start and the end of a snapshot.
 %%
+%% This module has the snapshot form `encoded' (see `peace_storage'), so
+%% the storage process encodes each snapshot term and gives the encoding to
+%% the server. The ETS table holds the decoded term. A backend that is given
+%% with `disk' receives the form that it states.
+%%
 %% The shipped `peace_storage_dets' runs under the simulation in this way.
 %% The dets calls of `peace_storage_dets' go to `eta_dets'. `eta_dets' keeps
 %% the file but is not dets. The simulation therefore tests how the backend
@@ -32,7 +38,7 @@
 
 -behaviour(peace_storage).
 
--export([open/2, write/2, close/1, snapshot_begin/2, snapshot_continue/1]).
+-export([open/2, write/2, close/1, snapshot_begin/2, snapshot_continue/1, snapshot_form/0]).
 -export([promised/2, entries/2, snapshot_index/2, decided/3]).
 
 open(Id, Args = #{tab := Tab}) ->
@@ -51,6 +57,11 @@ open(Id, Args = #{tab := Tab}) ->
             Stored = stored(Tab, Id),
             _ = Recovered =:= Stored orelse ets:insert(Tab, {{disk_differs, Id}, Recovered, Stored}),
             {ok, {Tab, Id, {Mod, Disk, Node}}, Recovered};
+        #{snapshot_steps := Steps} ->
+            %% A snapshot is stored in `Steps' steps. The storage process
+            %% performs writes between two steps, so a server commits and
+            %% takes further snapshots while a snapshot is stored.
+            {ok, {Tab, Id, {steps, Steps}}, stored(Tab, Id)};
         #{supply_incarnation := true} ->
             %% The backend supplies the incarnation of the server. See
             %% `peace_storage:stored()'. The value is the number of times
@@ -92,6 +103,9 @@ write(Batch, {Tab, Id, {Mod, Disk0, Node}}) ->
     ok = note_unsynced(Batch, Tab, Id),
     {ok, _} = write(Batch, {Tab, Id, none}),
     {ok, {Tab, Id, {Mod, Disk, Node}}};
+write(Batch, {Tab, Id, Steps = {steps, _}}) ->
+    {ok, _} = write(Batch, {Tab, Id, none}),
+    {ok, {Tab, Id, Steps}};
 write(Batch, State = {Tab, Id, none}) ->
     Promised = [{{Id, promised}, B} || {promised, B} <- maps:to_list(Batch)] ++ [{{Id, meta}, M} || {meta, M} <- maps:to_list(Batch)],
     Entries = [{{Id, I}, Entry} || {I, Entry} <- maps:get(entries, Batch, [])],
@@ -102,8 +116,8 @@ write(Batch, State = {Tab, Id, none}) ->
     %% snapshot within one step.
     ok = decided(Tab, Id, Batch),
     case Batch of
-        #{snapshot := Snapshot = {Index, _}} ->
-            true = ets:insert(Tab, {{Id, snapshot}, Snapshot}),
+        #{snapshot := {Index, Snapshot}} ->
+            true = ets:insert(Tab, {{Id, snapshot}, {Index, peace_storage:snapshot_term(Snapshot)}}),
             _ = ets:select_delete(Tab, [
                 {{{Id, '$1'}, '_'}, [{is_integer, '$1'}, {'=<', '$1', Index}], [true]}
             ]),
@@ -116,11 +130,14 @@ write(Batch, State = {Tab, Id, none}) ->
 snapshot_begin(Batch, {Tab, Id, {Mod, Disk0, Node}}) ->
     case erlang:function_exported(Mod, snapshot_begin, 2) of
         true ->
-            {more, Disk} = eta_net:with_node(Node, fun() -> Mod:snapshot_begin(Batch, Disk0) end),
+            ForBackend = peace_storage:for_backend(Mod, Batch),
+            {more, Disk} = eta_net:with_node(Node, fun() -> Mod:snapshot_begin(ForBackend, Disk0) end),
             {more, {Tab, Id, {Mod, Disk, Node}, Batch}};
         false ->
             {more, {Tab, Id, {Mod, Disk0, Node}, Batch}}
     end;
+snapshot_begin(Batch, {Tab, Id, {steps, Steps}}) ->
+    {more, {Tab, Id, {steps, Steps}, {Batch, Steps}}};
 snapshot_begin(Batch, {Tab, Id, none}) ->
     {more, {Tab, Id, none, Batch}}.
 
@@ -140,6 +157,16 @@ snapshot_continue({Tab, Id, {Mod, Disk0, Node}, Batch}) ->
             {ok, State} = write(Batch, {Tab, Id, {Mod, Disk0, Node}}),
             {done, State}
     end;
+snapshot_continue({Tab, Id, Steps = {steps, _}, {Batch, 1}}) ->
+    {ok, _} = write(Batch, {Tab, Id, none}),
+    {done, {Tab, Id, Steps}};
+snapshot_continue({Tab, Id, Steps = {steps, _}, {Batch, Left}}) ->
+    %% Each step takes 2 ms of the clock of the simulation, as a write to a
+    %% disk does. Without the wait, every step of a snapshot runs in one
+    %% step of the scheduler, and no server event happens between two
+    %% steps.
+    ok = eta_time:sleep(2),
+    {more, {Tab, Id, Steps, {Batch, Left - 1}}};
 snapshot_continue({Tab, Id, none, Batch}) ->
     {ok, State} = write(Batch, {Tab, Id, none}),
     {done, State}.
@@ -206,6 +233,9 @@ decided(Tab, Id, Batch) ->
         end,
         maps:get(entries, Batch, [])
     ).
+
+snapshot_form() ->
+    encoded.
 
 close({Tab, Id, Disk, _Snapshot}) ->
     close({Tab, Id, Disk});

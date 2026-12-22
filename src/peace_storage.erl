@@ -44,8 +44,9 @@
 -module(peace_storage).
 
 -export([open/3, write/3, close/2, snapshot_begin/3, snapshot_continue/2]).
+-export([snapshot_form/1, for_backend/2, snapshot_term/1]).
 
--export_type([storage/0, stored/0, batch/0, meta/0]).
+-export_type([storage/0, stored/0, batch/0, meta/0, snapshot_form/0]).
 
 -type storage() :: {module(), Args :: term()}.
 
@@ -122,14 +123,39 @@
 %%
 %% A backend without these functions receives the snapshot in a batch, with
 %% `write/2'.
+%%
+%% == The form of a snapshot ==
+%%
+%% The snapshot of a batch is either the snapshot term or an encoding of
+%% the term from `peace_chunks' (`peace_chunks:encoded()'). A backend may
+%% export `snapshot_form/0' to state the form that it receives:
+%%
+%% <ul>
+%% <li>`term': the backend receives the term. This is the form when the
+%%   backend does not export `snapshot_form/0'. This module decodes an
+%%   encoded snapshot before it calls the backend.</li>
+%% <li>`encoded': the backend receives an encoding. `peace_writer' encodes
+%%   a snapshot term before it calls the backend, and sends the encoding to
+%%   the server, which uses it for transfers (see `peace_transfer').</li>
+%% <li>`any': the backend receives the form that the server sent. Neither
+%%   module converts the snapshot.</li>
+%% </ul>
+%%
+%% `peace_server' sends a snapshot that it received from another server as
+%% the encoding that it received. A backend with the form `encoded' or
+%% `any' then stores that snapshot without encoding it again.
+%%
+%% `open/2' always returns the snapshot term.
 -type batch() :: #{
     promised => peace:epoch(),
     %% Replaces the stored `meta'.
     meta => meta(),
     entries => [{peace:index(), peace_core:entry()}],
-    snapshot => {peace:index(), peace_core:snapshot()},
+    snapshot => {peace:index(), peace_core:snapshot() | peace_chunks:encoded()},
     sync => boolean()
 }.
+
+-type snapshot_form() :: term | encoded | any.
 
 %% An `{error, Reason}' result, or an exception, means that the backend
 %% cannot guarantee the data. `peace_server' then stops and is not
@@ -144,7 +170,8 @@
     {more | done, State :: term()} | {error, term()}.
 -callback snapshot_continue(State :: term()) ->
     {more | done, State :: term()} | {error, term()}.
--optional_callbacks([snapshot_begin/2, snapshot_continue/1]).
+-callback snapshot_form() -> snapshot_form().
+-optional_callbacks([snapshot_begin/2, snapshot_continue/1, snapshot_form/0]).
 
 -spec open(module(), peace:server_id(), term()) -> {ok, term(), stored()} | {error, term()}.
 open(Mod, ServerId, Args) ->
@@ -152,18 +179,52 @@ open(Mod, ServerId, Args) ->
 
 -spec write(module(), batch(), term()) -> {ok, term()} | {error, term()}.
 write(Mod, Batch, State) ->
-    Mod:write(Batch, State).
+    Mod:write(for_backend(Mod, Batch), State).
 
 %% @doc Starts to store the snapshot of `Batch'. A backend that does not
 %% store a snapshot in steps stores the snapshot in this call.
 -spec snapshot_begin(module(), batch(), term()) -> {more | done, term()} | {error, term()}.
-snapshot_begin(Mod, Batch, State) ->
+snapshot_begin(Mod, Batch0, State) ->
+    Batch = for_backend(Mod, Batch0),
     case erlang:function_exported(Mod, snapshot_begin, 2) of
         true ->
             Mod:snapshot_begin(Batch, State);
         false ->
             snapshot_in_one_write(Mod, Batch, State)
     end.
+
+%% @doc The form of a snapshot that the backend `Mod' receives. See "The
+%% form of a snapshot".
+-spec snapshot_form(module()) -> snapshot_form().
+snapshot_form(Mod) ->
+    _ = code:ensure_loaded(Mod),
+    case erlang:function_exported(Mod, snapshot_form, 0) of
+        true ->
+            Mod:snapshot_form();
+        false ->
+            term
+    end.
+
+%% @doc Returns `Batch' with the snapshot in the form that the backend `Mod'
+%% receives. Converts only an encoded snapshot for a backend with the form
+%% `term'.
+-spec for_backend(module(), batch()) -> batch().
+for_backend(Mod, Batch = #{snapshot := {Index, Encoded = {encoded, _, _, _}}}) ->
+    case snapshot_form(Mod) of
+        term ->
+            Batch#{snapshot => {Index, snapshot_term(Encoded)}};
+        _EncodedOrAny ->
+            Batch
+    end;
+for_backend(_Mod, Batch) ->
+    Batch.
+
+%% @doc The snapshot term of a snapshot in either form.
+-spec snapshot_term(peace_core:snapshot() | peace_chunks:encoded()) -> peace_core:snapshot().
+snapshot_term({encoded, Chunks, _Size, _Crc}) ->
+    peace_chunks:decode(Chunks);
+snapshot_term(Snapshot) ->
+    Snapshot.
 
 snapshot_in_one_write(Mod, Batch, State) ->
     case Mod:write(Batch, State) of

@@ -208,6 +208,28 @@ scope depends on the results of milestone 1.
       or to store it, and decodes the whole binary to receive it. A bound
       needs a machine callback that produces and consumes the state in
       parts.
+      - [x] Stage 1: remove the copies that do not need an API change.
+            Done on 2026-12-20. The storage process encodes a snapshot
+            once, and the server sends that encoding in transfers while the
+            snapshot is stored. A server stores a received snapshot from
+            the bytes that it received. At most one snapshot waits for the
+            storage process. The receiver and the write-ahead log append
+            each chunk to one binary instead of joining a list of chunks,
+            and the write-ahead log reads a checkpoint one record at a time.
+            Peak memory above an empty node, for a map of small tuples with
+            an encoding of 1028 MB, measured with the real modules outside
+            a cluster on the benchmark machine:
+            - restart from a checkpoint: 9,930 MB before, 5,329 MB after;
+            - a follower stores a received snapshot: 7,606 MB before (a
+              copy of the state and a second encoding), 3,922 MB after (the
+              state and the received bytes, held before the step).
+            For maps of 1 KB and 64 KB binaries, restart used 28% and 48%
+            less memory. Receiving a snapshot changed by less than 5% at
+            1000 MB.
+      - [ ] Stage 2: add machine callbacks that produce and consume the
+            state in parts, with a default for a map. Encode in the server
+            process one chunk at a time. Send transfers from the checkpoint
+            file and receive them into a file.
 - [ ] Evaluate a transport that is separate from Erlang distribution for
       large messages.
 
@@ -366,7 +388,11 @@ formats passes in the simulation and in the Jepsen test.
 
 Goal: a published, versioned package.
 
-- [ ] Set up CI for `make test`, `make dst`, `make trace` and `make tlc`.
+- [x] Set up CI for `make test`, `make dst`, `make trace` and `make tlc`.
+      `.github/workflows/ci.yml` runs the unit tests, Dialyzer, the
+      deterministic simulation and trace validation on each push.
+      `.github/workflows/model.yml` runs the quick TLC configs on each
+      change in `formal/`.
 - [ ] Run `make ind` and `make tlc-long` in CI on a schedule or when the
       models change.
 - [ ] Pin the eta dependency to a released version.

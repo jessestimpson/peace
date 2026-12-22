@@ -110,7 +110,7 @@ write_between_snapshot_steps_test() ->
     {ok, Writer, #{}} = peace_writer:start_link(Id, peace_step_storage, #{test => self()}),
     Snapshot = #{snapshot => {2, {state, #{}, cfg}}},
     Batch = #{entries => [{3, {learned, x}}]},
-    ok = peace_writer:snapshot(Writer, Snapshot),
+    ok = peace_writer:snapshot(Writer, Snapshot, 64),
     receive
         {began, Snapshot} -> ok
     end,

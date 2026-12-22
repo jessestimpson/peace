@@ -33,6 +33,17 @@
 %% the server. After the snapshot is stored, this process sends
 %% `#snapshot_written{writer}' to the server.
 %%
+%% A backend with the snapshot form `encoded' receives an encoding (see
+%% "The form of a snapshot" in `peace_storage'). If the server sends the
+%% snapshot term, this process encodes the term in chunks of the size of a
+%% transfer chunk, and sends `#snapshot_encoded{}' to the server. The server
+%% sends that encoding to a server that needs the snapshot (see
+%% `peace_transfer'), so the snapshot is encoded once for storage and
+%% transfers. The steps of the snapshot run in `handle_continue/2', after
+%% `handle_cast/2' returns. `gen_server' keeps the message of a callback
+%% until the callback returns, so this process holds the term only while it
+%% encodes the term.
+%%
 %% The writes that are performed between two steps were sent after the
 %% snapshot. `peace_core' guarantees that every index under a snapshot was
 %% written as decided by a write that was sent before the snapshot. Those
@@ -61,8 +72,8 @@
 -include("peace_eta.hrl").
 -include("peace_msg.hrl").
 
--export([start_link/3, write/3, snapshot/2, stop/1, name/1, merge/1]).
--export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
+-export([start_link/3, write/3, snapshot/3, stop/1, name/1, merge/1]).
+-export([init/1, handle_call/3, handle_cast/2, handle_continue/2, handle_info/2, terminate/2]).
 
 %% The time to wait for the storage process of an earlier server process
 %% to stop.
@@ -112,12 +123,13 @@ start_link_after_stop(OldPid, Id, Mod, Args) ->
 write(Pid, Seq, Batch) ->
     gen_server:cast(Pid, #write{seq = Seq, batch = Batch}).
 
-%% @doc Sends a snapshot. `Batch' holds only the key `snapshot'. The
-%% storage process answers with `#snapshot_written{}' after the
+%% @doc Sends a snapshot. `Batch' holds only the key `snapshot'.
+%% `ChunkBytes' is the size of a chunk if this process encodes the snapshot.
+%% The storage process answers with `#snapshot_written{}' after the
 %% snapshot is stored.
--spec snapshot(pid(), peace_storage:batch()) -> ok.
-snapshot(Pid, Batch) ->
-    gen_server:cast(Pid, #snapshot{batch = Batch}).
+-spec snapshot(pid(), peace_storage:batch(), pos_integer()) -> ok.
+snapshot(Pid, Batch, ChunkBytes) ->
+    gen_server:cast(Pid, #snapshot{batch = Batch, chunk_bytes = ChunkBytes}).
 
 %% @doc Closes the backend and stops the storage process.
 -spec stop(pid()) -> ok.
@@ -151,10 +163,13 @@ handle_call(_Other, _From, State) ->
 
 handle_cast(#write{seq = Seq, batch = Batch}, State) ->
     write_groups(take_writes([{Seq, [Batch]}]), State);
-handle_cast(#snapshot{batch = Batch}, State = #state{mod = Mod, storage = Storage}) ->
-    snapshot_step(catch peace_storage:snapshot_begin(Mod, Batch, Storage), State);
+handle_cast(#snapshot{batch = Batch, chunk_bytes = ChunkBytes}, State) ->
+    {noreply, State, {continue, {snapshot, encode_snapshot(Batch, ChunkBytes, State)}}};
 handle_cast(_Other, State) ->
     {noreply, State}.
+
+handle_continue({snapshot, Batch}, State = #state{mod = Mod, storage = Storage}) ->
+    snapshot_step(catch peace_storage:snapshot_begin(Mod, Batch, Storage), State).
 
 handle_info(_Other, State) ->
     {noreply, State}.
@@ -164,6 +179,23 @@ terminate(_Reason, #state{mod = Mod, storage = Storage}) ->
     ok;
 terminate(_Reason, _State) ->
     ok.
+
+%% Encodes the snapshot term of `Batch' for a backend with the form
+%% `encoded', and sends the encoding to the server. See "Snapshots".
+encode_snapshot(Batch = #{snapshot := {_Index, {encoded, _Chunks, _Size, _Crc}}}, _ChunkBytes, _State) ->
+    Batch;
+encode_snapshot(Batch = #{snapshot := {Index, Snapshot}}, ChunkBytes, State) ->
+    #state{server = Server, mod = Mod} = State,
+    case peace_storage:snapshot_form(Mod) of
+        encoded ->
+            Encoded = peace_chunks:encoded(Snapshot, ChunkBytes),
+            Server ! #snapshot_encoded{writer = self(), index = Index, encoded = Encoded},
+            Batch#{snapshot => {Index, Encoded}};
+        _TermOrAny ->
+            Batch
+    end;
+encode_snapshot(Batch, _ChunkBytes, _State) ->
+    Batch.
 
 %% Handles the result of one step of a snapshot. Before the next step, this
 %% function performs the writes that are in the mailbox.

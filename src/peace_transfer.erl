@@ -57,6 +57,16 @@
 %% The sender discards the encoded snapshot when every receiver has asked
 %% for the last chunk.
 %%
+%% == An encoding of the storage process ==
+%%
+%% The storage process encodes a snapshot that it stores (see
+%% `peace_writer'), and a receiver stores the chunks that it received.
+%% `adopt/5' gives such an encoding to the sender. The sender keeps the
+%% encoding while the snapshot is being stored, without a receiver, and
+%% offers it by the rules above. `release/1' discards the encoding when the
+%% snapshot is stored and no receiver reads it. A snapshot is therefore
+%% encoded once when a transfer starts while the snapshot is being stored.
+%%
 %% == The receiver ==
 %%
 %% The receiver receives one transfer at a time. `offered/5' handles an
@@ -89,10 +99,10 @@
 %% <li>The sender holds the whole encoded snapshot in memory. The encoding
 %%   refers to the binaries of more than 64 bytes in the snapshot and does
 %%   not copy them (see `peace_chunks').</li>
-%% <li>The receiver holds the chunks in memory. To decode, the receiver
-%%   joins the chunks into one binary, in the server process. The
-%%   allocation of a large binary stops every process of the node for a
-%%   time that grows with the size (see `peace_chunks').</li>
+%% <li>The receiver holds the received bytes in memory, in one binary that
+%%   grows with each chunk. The receiver decodes that binary in the server
+%%   process. The encoding and the decoded snapshot are then in memory
+%%   together, and the server stores the encoding (see `peace_server').</li>
 %% <li>If a receiver stops during a transfer, the sender keeps the encoded
 %%   snapshot until the sender needs a newer one.</li>
 %% <li>One chunk is sent per request. The rate of a transfer is at most one
@@ -110,7 +120,10 @@
     encode_failed/1,
     request/4,
     offered/5,
-    chunk/4
+    chunk/4,
+    adopt/5,
+    release/1,
+    source/1
 ]).
 -export_type([t/0, msg/0, id/0]).
 
@@ -125,6 +138,11 @@
 %% The records are in `peace_msg.hrl'.
 -type msg() :: #offer{} | #request{} | #chunk{}.
 
+%% Where the encoding that the sender keeps comes from: a process that
+%% encoded the snapshot for the transfer, the storage process, or an
+%% earlier transfer to this server.
+-type source() :: encoder | storage | received.
+
 %% The encoded snapshot that the sender keeps.
 -record(outgoing, {
     id :: id(),
@@ -132,15 +150,18 @@
     %% `chunk_bytes' bytes.
     chunks :: tuple(),
     %% The receivers that have not asked for the last chunk.
-    readers :: [peer()]
+    readers :: [peer()],
+    source :: source()
 }).
 
 %% The transfer that the receiver receives.
 -record(incoming, {
     peer :: peer(),
     id :: id(),
-    %% The chunks that were received, in reverse order.
-    chunks = [] :: [binary()],
+    %% The bytes that were received. Each chunk is appended to this binary.
+    %% The runtime system extends a binary that is appended to without
+    %% copying it, so the receiver does not join the chunks at the end.
+    received = <<>> :: binary(),
     %% The number of bytes that were received.
     offset = 0 :: non_neg_integer(),
     %% The CRC of the bytes that were received.
@@ -202,7 +223,7 @@ encoded(Index, Chunks, Size, Crc, Transfer = #transfer{outgoing = {encoding, Enc
     Encoding =:= Index
 ->
     Id = {Index, Size, Crc},
-    Outgoing = #outgoing{id = Id, chunks = list_to_tuple(Chunks), readers = Peers},
+    Outgoing = #outgoing{id = Id, chunks = list_to_tuple(Chunks), readers = Peers, source = encoder},
     Offers = [{send, Peer, #offer{id = Id}} || Peer <- Peers],
     {Transfer#transfer{outgoing = Outgoing}, Offers};
 encoded(_Index, _Chunks, _Size, _Crc, Transfer) ->
@@ -214,6 +235,75 @@ encode_failed(Transfer = #transfer{outgoing = {encoding, _Index, _Peers}}) ->
     Transfer#transfer{outgoing = undefined};
 encode_failed(Transfer) ->
     Transfer.
+
+%% @doc The storage process encoded the snapshot as of `Index', or this
+%% server received it. `Floor' is the snapshot index of this server. Returns
+%% the offers for the receivers that wait for an encoding. See "An encoding
+%% of the storage process".
+%%
+%% The sender adopts the encoding only if the sender holds no encoding that
+%% a receiver reads. The sender divides the encoding into chunks of its own
+%% chunk size, without copying the binaries (see `peace_chunks:rechunk/2').
+-spec adopt(storage | received, peace:index(), peace_chunks:encoded(), peace:index(), t()) ->
+    {t(), [{send, peer(), msg()}]}.
+adopt(Source, Index, {encoded, Chunks, Size, Crc}, Floor, Transfer = #transfer{chunk_bytes = ChunkBytes}) when
+    Index >= Floor
+->
+    adopt_chunks(Source, {Index, Size, Crc}, rechunk(Chunks, ChunkBytes), Transfer);
+adopt(_Source, _Index, _Encoded, _Floor, Transfer) ->
+    {Transfer, []}.
+
+%% Chunks that already have the chunk size are kept as they are.
+rechunk(Chunks, ChunkBytes) ->
+    case has_chunk_size(Chunks, ChunkBytes) of
+        true ->
+            Chunks;
+        false ->
+            peace_chunks:rechunk(Chunks, ChunkBytes)
+    end.
+
+adopt_chunks(Source, Id, Chunks, Transfer = #transfer{outgoing = Outgoing}) ->
+    case Outgoing of
+        undefined ->
+            {Transfer#transfer{outgoing = outgoing(Source, Id, Chunks, [])}, []};
+        #outgoing{readers = []} ->
+            {Transfer#transfer{outgoing = outgoing(Source, Id, Chunks, [])}, []};
+        {encoding, _EncodingIndex, Peers} ->
+            %% The receivers that wait for the encoding in progress take the
+            %% adopted encoding. The result of the encoding in progress does
+            %% not match the state, and `encoded/5' ignores it.
+            Offers = [{send, Peer, #offer{id = Id}} || Peer <- Peers],
+            {Transfer#transfer{outgoing = outgoing(Source, Id, Chunks, Peers)}, Offers};
+        #outgoing{} ->
+            {Transfer, []}
+    end.
+
+outgoing(Source, Id, Chunks, Readers) ->
+    #outgoing{id = Id, chunks = list_to_tuple(Chunks), readers = Readers, source = Source}.
+
+%% Every chunk except the last chunk holds `ChunkBytes' bytes.
+has_chunk_size([], _ChunkBytes) ->
+    true;
+has_chunk_size([_Last], _ChunkBytes) ->
+    true;
+has_chunk_size([Chunk | Rest], ChunkBytes) ->
+    iolist_size(Chunk) =:= ChunkBytes andalso has_chunk_size(Rest, ChunkBytes).
+
+%% @doc The snapshot that the storage process stored is stored. Discards an
+%% adopted encoding that no receiver reads.
+-spec release(t()) -> t().
+release(Transfer = #transfer{outgoing = #outgoing{readers = []}}) ->
+    Transfer#transfer{outgoing = undefined};
+release(Transfer) ->
+    Transfer.
+
+%% @doc The source of the encoding that the sender keeps. The simulation
+%% counts the transfers from each source.
+-spec source(t()) -> none | source().
+source(#transfer{outgoing = #outgoing{source = Source}}) ->
+    Source;
+source(_Transfer) ->
+    none.
 
 %% @doc `Peer' asked for the chunk at `Offset' of the transfer `Id'.
 -spec request(peer(), id(), non_neg_integer(), t()) -> {t(), [{send, peer(), msg()}]}.
@@ -290,8 +380,11 @@ start_receiving(Peer, Id, Now, Transfer) ->
     {Transfer#transfer{incoming = Incoming}, [{send, Peer, #request{id = Id, offset = 0}}]}.
 
 %% @doc The message `chunk' arrived from `Peer'. The third element of the
-%% result is the `install' message for `peace_core', after the last chunk.
--spec chunk(peer(), #chunk{}, integer(), t()) -> {t(), [{send, peer(), msg()}], none | #install{}}.
+%% result is the `install' message for `peace_core' and the chunks that
+%% were received, after the last chunk. The server stores the snapshot from
+%% those chunks. See "The form of a snapshot" in `peace_storage'.
+-spec chunk(peer(), #chunk{}, integer(), t()) ->
+    {t(), [{send, peer(), msg()}], none | {#install{}, peace_chunks:encoded()}}.
 chunk(Peer, #chunk{id = Id, offset = Offset, bytes = Chunk}, Now, Transfer = #transfer{incoming = Incoming}) ->
     case Incoming of
         #incoming{peer = Peer, id = Id, offset = Offset} when byte_size(Chunk) > 0 ->
@@ -301,9 +394,9 @@ chunk(Peer, #chunk{id = Id, offset = Offset, bytes = Chunk}, Now, Transfer = #tr
             {Transfer, [], none}
     end.
 
-store_chunk(Chunk, Now, Incoming = #incoming{chunks = Chunks, offset = Offset, crc = Crc}) ->
+store_chunk(Chunk, Now, Incoming = #incoming{received = Received, offset = Offset, crc = Crc}) ->
     Incoming#incoming{
-        chunks = [Chunk | Chunks],
+        received = <<Received/binary, Chunk/binary>>,
         offset = Offset + byte_size(Chunk),
         crc = erlang:crc32(Crc, Chunk),
         asked = Now
@@ -315,20 +408,21 @@ chunk_stored(Incoming = #incoming{id = {_Index, Size, _Crc}, offset = Offset}, T
     #incoming{peer = Peer, id = Id} = Incoming,
     {Transfer#transfer{incoming = Incoming}, [{send, Peer, #request{id = Id, offset = Offset}}], none};
 chunk_stored(Incoming = #incoming{id = {Index, Size, Crc}}, Transfer) ->
-    #incoming{offset = Offset, crc = ReceivedCrc, chunks = Chunks} = Incoming,
+    #incoming{offset = Offset, crc = ReceivedCrc, received = Received} = Incoming,
     case Offset =:= Size andalso ReceivedCrc =:= Crc of
         true ->
-            {Transfer#transfer{incoming = undefined}, [], install_message(Index, Chunks)};
+            {Transfer#transfer{incoming = undefined}, [], install_message(Index, Size, Crc, Received)};
         false ->
             %% The bytes are not the bytes that the sender announced.
             {Transfer#transfer{incoming = undefined}, [], none}
     end.
 
-%% `Chunks' holds the chunks in reverse order.
-install_message(Index, Chunks) ->
-    try peace_chunks:decode(lists:reverse(Chunks)) of
+%% The decoded snapshot refers to `Received' for its binaries of more than
+%% 64 bytes, and the encoding for storage is `Received' as one chunk.
+install_message(Index, Size, Crc, Received) ->
+    try binary_to_term(Received) of
         Snapshot ->
-            #install{index = Index, snapshot = Snapshot}
+            {#install{index = Index, snapshot = Snapshot}, {encoded, [Received], Size, Crc}}
     catch
         error:badarg ->
             none
