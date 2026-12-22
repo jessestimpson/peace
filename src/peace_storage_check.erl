@@ -9,6 +9,9 @@
 %% The check applies to a backend whose data survives the end of the process
 %% that opened the store. `peace_storage_mem' does not pass it.
 %%
+%% For a backend with the snapshot form `stream', the check writes a
+%% snapshot as a stream, and the entries of the batch after the stream.
+%%
 %% See `peace_storage' for the meaning of each key of a batch.
 -module(peace_storage_check).
 
@@ -16,6 +19,11 @@
 
 -define(SERVER_ID, {peace_storage_check, node()}).
 -define(ROUNDS, 6).
+%% The machine of the snapshots of the check. A snapshot is decoded with the
+%% machine, and this machine has no part callbacks.
+-define(CHECK_MACHINE, {module, ?MODULE, []}).
+%% The size of a chunk of a snapshot that is written as a stream.
+-define(CHUNK_BYTES, 16).
 
 %% @doc Opens the store in a separate process, closes it, and returns the
 %% data that the open recovered. A store that was never written to must
@@ -100,7 +108,7 @@ batch_of_kind(4, _Round, _Count, _Entries) ->
     #{};
 batch_of_kind(5, Round, Count, Entries) ->
     #{
-        snapshot => {Count, {{state, Round}, #{}}},
+        snapshot => {Count, {{state, Round}, #{}, config}},
         entries => [Entry || Entry = {Index, _} <- Entries, Index > Count]
     };
 batch_of_kind(6, Round, _Count, _Entries) ->
@@ -146,7 +154,9 @@ recovered_by_owner(Storage, Batches, End) ->
     Recovered.
 
 own_store(Checker, {Mod, Args}, Batches, End) ->
-    {ok, Opened, Stored} = peace_storage:open(Mod, ?SERVER_ID, Args),
+    {ok, Opened, OpenedData} = peace_storage:open(Mod, ?SERVER_ID, Args),
+    Read = fun(Position) -> peace_storage:snapshot_read(Mod, Position, Opened) end,
+    {ok, Stored} = peace_storage:load_snapshot(Read, ?CHECK_MACHINE, OpenedData),
     Checker ! {recovered, self(), Stored},
     Written = write_batches(Mod, Batches, Opened),
     end_owner(End, Checker, Mod, Written).
@@ -154,8 +164,27 @@ own_store(Checker, {Mod, Args}, Batches, End) ->
 write_batches(_Mod, [], State) ->
     State;
 write_batches(Mod, [Batch | Rest], State) ->
-    {ok, Written} = peace_storage:write(Mod, Batch, State),
+    {ok, Written} = write_batch(Mod, Batch, State),
     write_batches(Mod, Rest, Written).
+
+write_batch(Mod, Batch = #{snapshot := {Index, Snapshot}}, State) ->
+    case peace_storage:snapshot_form(Mod) of
+        stream ->
+            {ok, Begun} = peace_storage:snapshot_stream_begin(Mod, Index, State),
+            Encoder = peace_snapshot:encoder(?CHECK_MACHINE, Snapshot, ?CHUNK_BYTES),
+            {ok, Streamed} = write_stream(Mod, peace_snapshot:next(Encoder), Begun),
+            peace_storage:write(Mod, maps:remove(snapshot, Batch), Streamed);
+        term ->
+            peace_storage:write(Mod, Batch, State)
+    end;
+write_batch(Mod, Batch, State) ->
+    peace_storage:write(Mod, Batch, State).
+
+write_stream(Mod, {chunk, Chunk, Encoder}, State) ->
+    {ok, Written} = peace_storage:snapshot_stream_chunk(Mod, Chunk, State),
+    write_stream(Mod, peace_snapshot:next(Encoder), Written);
+write_stream(Mod, {done, Size, Crc}, State) ->
+    peace_storage:snapshot_stream_end(Mod, Size, Crc, State).
 
 %% An owner that must be killed tells the checker that the writes have
 %% returned, and then waits for the kill.

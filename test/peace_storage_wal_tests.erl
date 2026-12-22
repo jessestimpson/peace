@@ -14,6 +14,7 @@
 
 -define(ID, {peace_storage_wal_tests, node()}).
 -define(IO, peace_storage_faulty_io).
+-define(CHECK_MACHINE, {module, peace_test_machine, []}).
 
 %% Three batches and the data that an open recovers after each.
 b1() -> #{promised => {1, ?ID}, entries => [{1, entry(1, a)}, {2, entry(1, b)}]}.
@@ -169,13 +170,13 @@ failed_checkpoint_test() ->
                 {W0, _} = open(Sub),
                 {ok, W1} = write_all([b1(), b2(), b3()], W0),
                 ok = ?IO:arm(Fault),
-                ?assertMatch({error, {checkpoint, _}}, peace_storage_wal:write(snap(), W1), Fault),
+                ?assertMatch({error, {checkpoint, _}}, write(snap(), W1), Fault),
                 ok = ?IO:disarm(),
                 {W2, Recovered} = open(Sub),
                 ?assertEqual(s3(), Recovered, Fault),
                 %% The open removed the temporary file.
                 ?assertEqual([], filelib:wildcard(filename:join([Sub, "*", "*.tmp"]))),
-                {ok, _} = peace_storage_wal:write(snap(), W2),
+                {ok, _} = write(snap(), W2),
                 {_, Recovered2} = open(Sub),
                 ?assertEqual(s4(), Recovered2, Fault)
             end,
@@ -189,10 +190,11 @@ failed_checkpoint_test() ->
 two_generations_test() ->
     with_dir(fun(Dir) ->
         {W0, _} = open(Dir),
-        {ok, W1} = write_all([b1(), b2(), b3()], W0),
+        #{entries := Above} = snap(),
+        {ok, W1} = write_all([b1(), b2(), b3(), #{entries => Above}], W0),
         Old = log(Dir),
         {ok, OldBin} = file:read_file(Old),
-        {ok, _} = peace_storage_wal:write(snap(), W1),
+        {ok, _} = write(maps:with([snapshot], snap()), W1),
         ?assertNot(filelib:is_regular(Old)),
         ok = file:write_file(Old, OldBin),
         [New] = filelib:wildcard(filename:join([Dir, "*", "*.wal"])) -- [Old],
@@ -207,47 +209,125 @@ two_generations_test() ->
 
 %% ---------------------------------------------------------------------------
 
-%% A snapshot that is larger than one chunk, at index 2.
-large() -> {2, {lists:seq(1, 300), #{}, cfg}}.
-
 open_chunked(Dir) ->
-    {ok, W, Stored} = peace_storage_wal:open(?ID, #{dir => Dir, io => ?IO, checkpoint_chunk_bytes => 64}),
-    {W, Stored}.
+    {ok, W, Opened} = peace_storage_wal:open(?ID, #{dir => Dir, io => ?IO, checkpoint_sync_bytes => 64}),
+    {W, load(W, Opened)}.
 
-finish({more, W}) -> finish(peace_storage_wal:snapshot_continue(W));
-finish({done, W}) -> W.
-
-chunked_checkpoint_test() ->
+%% A snapshot that arrives as a stream. Writes between the chunks are part
+%% of the checkpoint.
+stream_checkpoint_test() ->
     with_dir(fun(Dir) ->
         {W0, _} = open_chunked(Dir),
-        {ok, W1} = write_all([b1(), b2(), b3()], W0),
-        {ok, _} = peace_storage_wal:write(#{snapshot => large()}, W1),
+        {ok, W1} = write_all([b1(), b2()], W0),
+        {[First | Rest], Size, Crc} = encoded_parts(streamed()),
+        ?assert(length(Rest) > 3),
+        {ok, W2} = peace_storage_wal:snapshot_stream_begin(2, W1),
+        ?assertEqual({error, checkpoint_in_progress}, peace_storage_wal:snapshot_stream_begin(3, W2)),
+        ?assertEqual({error, snapshot_in_batch}, peace_storage_wal:write(snap(), W2)),
+        {ok, W3} = peace_storage_wal:snapshot_stream_chunk(First, W2),
+        {ok, W4} = peace_storage_wal:write(b3(), W3),
+        W5 = stream(Rest, W4),
+        {ok, W6} = peace_storage_wal:snapshot_stream_end(Size, Crc, W5),
+        Expected = #{promised => {2, ?ID}, snapshot => {2, streamed()}, entries => #{3 => entry(1, c)}},
         [Ckpt] = filelib:wildcard(filename:join([Dir, "*", "*.ckpt"])),
         %% The checkpoint holds the snapshot in more than one record.
         {ok, Bin} = file:read_file(Ckpt),
         ?assert(length(binary:matches(Bin, <<16#70656163:32>>)) > 3),
-        {_, Recovered} = open_chunked(Dir),
-        ?assertEqual(#{promised => {2, ?ID}, snapshot => large(), entries => #{3 => entry(1, c)}}, Recovered)
+        ?assertEqual(Expected, element(2, open_chunked(Dir))),
+        {ok, _} = peace_storage_wal:write(#{entries => [{4, entry(2, d)}]}, W6),
+        {_, #{entries := Entries}} = open_chunked(Dir),
+        ?assertEqual([3, 4], lists:sort(maps:keys(Entries)))
     end).
 
-%% A snapshot that is given encoded, in chunks of another size than the
-%% chunks of a checkpoint, is stored without being encoded again. `open/2'
-%% returns the snapshot term.
-encoded_snapshot_checkpoint_test() ->
-    ?assertEqual(encoded, peace_storage:snapshot_form(peace_storage_wal)),
+%% A stream that stops after any chunk leaves the previous generation. A
+%% stream that is completed with another size or CRC is refused.
+incomplete_stream_test() ->
     with_dir(fun(Dir) ->
+        {Chunks, Size, Crc} = encoded_parts(streamed()),
+        lists:foreach(
+            fun(Count) ->
+                Sub = filename:join(Dir, integer_to_list(Count)),
+                {W0, _} = open_chunked(Sub),
+                {ok, W1} = write_all([b1(), b2(), b3()], W0),
+                {ok, W2} = peace_storage_wal:snapshot_stream_begin(2, W1),
+                W3 = stream(lists:sublist(Chunks, Count), W2),
+                ?assertMatch({error, _}, peace_storage_wal:snapshot_stream_end(Size, Crc bxor 1, W3)),
+                _ = Count < length(Chunks) andalso
+                    ?assertMatch({error, _}, peace_storage_wal:snapshot_stream_end(Size, Crc, W3)),
+                ?assertEqual(s3(), element(2, open_chunked(Sub)), {chunks, Count}),
+                ?assertEqual([], filelib:wildcard(filename:join([Sub, "*", "*.tmp"])))
+            end,
+            lists:seq(0, length(Chunks))
+        )
+    end).
+
+%% A fault in any operation of a stream returns an error and leaves the
+%% previous generation.
+failed_stream_test() ->
+    with_dir(fun(Dir) ->
+        {Chunks, Size, Crc} = encoded_parts(streamed()),
+        lists:foreach(
+            fun(Fault) ->
+                Sub = filename:join(Dir, integer_to_list(erlang:phash2(Fault))),
+                {W0, _} = open_chunked(Sub),
+                {ok, W1} = write_all([b1(), b2(), b3()], W0),
+                {ok, W2} = peace_storage_wal:snapshot_stream_begin(2, W1),
+                ok = ?IO:arm(Fault),
+                ?assertMatch({error, {checkpoint, _}}, stream_to_end(Chunks, Size, Crc, W2), Fault),
+                ok = ?IO:disarm(),
+                ?assertEqual(s3(), element(2, open_chunked(Sub)), Fault)
+            end,
+            [{sync, eio}, {write, 0, enospc}, {write, 20, enospc}, {rename, eio}]
+        )
+    end).
+
+%% Every byte of the checkpoint of a stream is changed in turn. `open/2'
+%% reports every change.
+damaged_stream_checkpoint_test() ->
+    with_dir(fun(Dir) ->
+        {Chunks, Size, Crc} = encoded_parts(streamed()),
         {W0, _} = open_chunked(Dir),
-        {ok, W1} = write_all([b1(), b2(), b3()], W0),
-        {Index, Snapshot} = large(),
-        Encoded = {encoded, Chunks, _Size, _Crc} = peace_chunks:encoded(Snapshot, 37),
-        ?assert(length(Chunks) > 3),
-        {ok, _} = peace_storage_wal:write(#{snapshot => {Index, Encoded}}, W1),
+        {ok, W1} = write_all([b1(), b2()], W0),
+        {ok, W2} = peace_storage_wal:snapshot_stream_begin(2, W1),
+        {ok, _} = stream_to_end(Chunks, Size, Crc, W2),
         [Ckpt] = filelib:wildcard(filename:join([Dir, "*", "*.ckpt"])),
         {ok, Bin} = file:read_file(Ckpt),
-        ?assert(length(binary:matches(Bin, <<16#70656163:32>>)) > 3),
-        {_, Recovered} = open_chunked(Dir),
-        ?assertEqual(#{promised => {2, ?ID}, snapshot => large(), entries => #{3 => entry(1, c)}}, Recovered)
+        lists:foreach(
+            fun(Pos) ->
+                ok = file:write_file(Ckpt, flip(Bin, Pos)),
+                ?assertMatch({error, {damaged_checkpoint, _}}, peace_storage_wal:open(?ID, #{dir => Dir}), {flip, Pos})
+            end,
+            lists:seq(0, byte_size(Bin) - 1)
+        )
     end).
+
+streamed() -> {maps:from_list([{K, integer_to_binary(K)} || K <- lists:seq(1, 40)]), #{}, cfg}.
+
+encoded_parts(Snapshot) ->
+    encode_parts(peace_snapshot:next(peace_snapshot:encoder(?CHECK_MACHINE, Snapshot, 50)), []).
+
+encode_parts({chunk, Chunk, Encoder}, Chunks) ->
+    encode_parts(peace_snapshot:next(Encoder), [Chunk | Chunks]);
+encode_parts({done, Size, Crc}, Chunks) ->
+    {lists:reverse(Chunks), Size, Crc}.
+
+stream(Chunks, W0) ->
+    lists:foldl(
+        fun(Chunk, W) ->
+            {ok, W1} = peace_storage_wal:snapshot_stream_chunk(Chunk, W),
+            W1
+        end,
+        W0,
+        Chunks
+    ).
+
+stream_to_end([], Size, Crc, W) ->
+    peace_storage_wal:snapshot_stream_end(Size, Crc, W);
+stream_to_end([Chunk | Rest], Size, Crc, W) ->
+    case peace_storage_wal:snapshot_stream_chunk(Chunk, W) of
+        {ok, Written} -> stream_to_end(Rest, Size, Crc, Written);
+        {error, Reason} -> {error, Reason}
+    end.
 
 %% A record whose length field is larger than the rest of the checkpoint is
 %% damaged. `open/2' does not try to read that many bytes.
@@ -261,76 +341,37 @@ oversized_record_length_test() ->
         ?assertMatch({error, {damaged_checkpoint, _}}, peace_storage_wal:open(?ID, #{dir => Dir}))
     end).
 
-%% The writes that are made between the steps of a checkpoint are part of
-%% the checkpoint.
-writes_during_checkpoint_test() ->
-    with_dir(fun(Dir) ->
-        {W0, _} = open_chunked(Dir),
-        {ok, W1} = write_all([b1(), b2()], W0),
-        {more, W2} = peace_storage_wal:snapshot_begin(#{snapshot => large()}, W1),
-        {more, W3} = peace_storage_wal:snapshot_continue(W2),
-        {ok, W4} = peace_storage_wal:write(b3(), W3),
-        {more, W5} = peace_storage_wal:snapshot_continue(W4),
-        {ok, W6} = peace_storage_wal:write(#{entries => [{4, entry(2, d)}]}, W5),
-        ?assertEqual({error, checkpoint_in_progress}, peace_storage_wal:write(snap(), W6)),
-        W7 = finish({more, W6}),
-        Expected = #{
-            promised => {2, ?ID}, snapshot => large(), entries => #{3 => entry(1, c), 4 => entry(2, d)}
-        },
-        {_, Recovered} = open_chunked(Dir),
-        ?assertEqual(Expected, Recovered),
-        %% The store is usable after the checkpoint.
-        {ok, _} = peace_storage_wal:write(#{entries => [{5, entry(2, e)}]}, W7),
-        {_, #{entries := Entries}} = open_chunked(Dir),
-        ?assertEqual([3, 4, 5], lists:sort(maps:keys(Entries)))
-    end).
-
-%% A server that stops during a checkpoint recovers the previous
-%% generation, with the writes that were made during the checkpoint.
-stop_during_checkpoint_test() ->
-    with_dir(fun(Dir) ->
-        {W0, _} = open_chunked(Dir),
-        {ok, W1} = write_all([b1(), b2()], W0),
-        {more, W2} = peace_storage_wal:snapshot_begin(#{snapshot => large()}, W1),
-        {more, W3} = peace_storage_wal:snapshot_continue(W2),
-        {ok, _} = peace_storage_wal:write(b3(), W3),
-        {W4, Recovered} = open_chunked(Dir),
-        ?assertEqual(s3(), Recovered),
-        ?assertEqual([], filelib:wildcard(filename:join([Dir, "*", "*.tmp"]))),
-        {ok, _} = peace_storage_wal:write(#{snapshot => large()}, W4),
-        {_, #{snapshot := Snapshot}} = open_chunked(Dir),
-        ?assertEqual(large(), Snapshot)
-    end).
-
-%% A checkpoint that holds the snapshot in one record was written by an
-%% earlier version of the backend. `open/2' reads it.
-single_record_checkpoint_test() ->
-    with_dir(fun(Dir) ->
-        {W0, _} = open(Dir),
-        {ok, _} = write_all([b1(), b2(), b3(), snap()], W0),
-        [Ckpt] = filelib:wildcard(filename:join([Dir, "*", "*.ckpt"])),
-        #{snapshot := Snapshot, promised := Promised, entries := Entries} = s4(),
-        Payload = term_to_binary({Promised, Snapshot, Entries}),
-        Len = byte_size(Payload),
-        Record = <<16#70656163:32, Len:64, (erlang:crc32([<<Len:64>>, Payload])):32, Payload/binary>>,
-        ok = file:write_file(Ckpt, [<<"peacewal", 1:32>>, Record]),
-        {_, Recovered} = open(Dir),
-        ?assertEqual(s4(), Recovered)
-    end).
-
 open(Dir) ->
-    {ok, W, Stored} = peace_storage_wal:open(?ID, #{dir => Dir, io => ?IO}),
-    {W, Stored}.
+    {ok, W, Opened} = peace_storage_wal:open(?ID, #{dir => Dir, io => ?IO}),
+    {W, load(W, Opened)}.
+
+%% Reads the snapshot in the way that a server reads it.
+load(W, Opened) ->
+    Read = fun(Position) -> peace_storage_wal:snapshot_read(Position, W) end,
+    {ok, Stored} = peace_storage:load_snapshot(Read, ?CHECK_MACHINE, Opened),
+    Stored.
 
 write_all(Batches, W0) ->
     {ok, lists:foldl(
         fun(Batch, W) ->
-            {ok, W1} = peace_storage_wal:write(Batch, W),
+            {ok, W1} = write(Batch, W),
             W1
         end,
         W0,
         Batches
     )}.
+
+%% Writes a batch. A snapshot in the batch is written as a stream, before
+%% the rest of the batch.
+write(Batch = #{snapshot := {Index, Snapshot}}, W0) ->
+    {Chunks, Size, Crc} = encoded_parts(Snapshot),
+    maybe
+        {ok, W1} ?= peace_storage_wal:snapshot_stream_begin(Index, W0),
+        {ok, W2} ?= stream_to_end(Chunks, Size, Crc, W1),
+        peace_storage_wal:write(maps:remove(snapshot, Batch), W2)
+    end;
+write(Batch, W) ->
+    peace_storage_wal:write(Batch, W).
 
 log(Dir) ->
     [Log] = filelib:wildcard(filename:join([Dir, "*", "*.wal"])),

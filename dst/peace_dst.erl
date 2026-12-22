@@ -1535,16 +1535,16 @@ server_config(I, Id, Founders, Mode, Tab, Config) ->
 server_config1(I, Id, _Founders, Mode, Tab, Config) ->
     Storage =
         case {maps:get(disk, Config, model), Mode} of
-            {model, _} -> maps:merge(#{tab => Tab}, maps:with([snapshot_steps], Config));
+            {model, _} -> maps:merge(#{tab => Tab}, maps:with([chunk_ms], Config));
             {dets, lossy_disk} ->
                 #{tab => Tab, node => node_name(I), disk => {peace_dst_lossy_disk, #{dir => disk_dir()}}};
             {dets, _} ->
                 #{tab => Tab, node => node_name(I), disk => {peace_storage_dets, #{dir => disk_dir()}}};
             {wal, unsynced_wal} ->
-                Args = #{dir => disk_dir(), io => peace_dst_nosync_io, checkpoint_chunk_bytes => 48},
+                Args = #{dir => disk_dir(), io => peace_dst_nosync_io, checkpoint_sync_bytes => 48},
                 #{tab => Tab, node => node_name(I), disk => {peace_storage_wal, Args}};
             {wal, _} ->
-                #{tab => Tab, node => node_name(I), disk => {peace_storage_wal, #{dir => disk_dir(), checkpoint_chunk_bytes => 48}}}
+                #{tab => Tab, node => node_name(I), disk => {peace_storage_wal, #{dir => disk_dir(), checkpoint_sync_bytes => 48}}}
         end,
     Base = #{
         id => Id,
@@ -1562,7 +1562,7 @@ server_config1(I, Id, _Founders, Mode, Tab, Config) ->
         %% A snapshot of the machine of the simulation is a few hundred
         %% bytes. The chunk size is small enough that a server sends every
         %% snapshot in several chunks.
-        snapshot_chunk_bytes => maps:get(snapshot_chunk_bytes, Config, 48)
+        snapshot_chunk_bytes => maps:get(snapshot_chunk_bytes, Config, 256)
     },
     Leased0 = maps:merge(Base, maps:with([read_lease_ms, propose_to, max_pending, max_mailbox], Config)),
     %% The clocks of the servers run at different rates. The clock of every

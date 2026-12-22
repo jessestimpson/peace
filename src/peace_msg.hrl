@@ -153,19 +153,28 @@
     batch :: peace_storage:batch()
 }).
 
-%% A cast to the writer: write a snapshot. See `peace_storage'. A writer
-%% that encodes the snapshot uses chunks of `chunk_bytes' bytes, which is
-%% the chunk size of a transfer. See `peace_writer'.
+%% A cast to the writer: write the snapshot of a batch. See `peace_storage'.
 -record(snapshot, {
-    batch :: peace_storage:batch(),
-    chunk_bytes :: pos_integer()
+    batch :: peace_storage:batch()
 }).
 
-%% The writer encoded the snapshot at `index'. See `peace_writer'.
--record(snapshot_encoded, {
-    writer :: pid(),
-    index :: peace:index(),
-    encoded :: peace_chunks:encoded()
+%% Casts to the writer: store the snapshot at `index', which arrives as a
+%% stream of chunks. `size' and `crc' are those of the whole encoding. See
+%% "Snapshots as a stream" in `peace_storage'.
+-record(stream_begin, {
+    index :: peace:index()
+}).
+-record(stream_chunk, {
+    bytes :: iodata()
+}).
+-record(stream_end, {
+    size :: non_neg_integer(),
+    crc :: non_neg_integer()
+}).
+
+%% The writer stored a chunk and can take the next chunk.
+-record(stream_chunk_written, {
+    writer :: pid()
 }).
 
 %% The writer finished every write up to `seq'.

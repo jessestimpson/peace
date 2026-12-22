@@ -318,13 +318,14 @@ lease_fence_is_needed_test_() ->
 %% stop being bound by a lease long before a leader with a true clock stops
 %% relying on the lease, and a read returns stale state. This is not a bug
 %% in peace. The test shows that the simulation detects a violation of the
-%% clock assumption. About one seed in three hundred produces the violation,
-%% so the search starts near a seed that produces the violation.
+%% clock assumption. About one seed in six hundred produces the violation,
+%% so the search starts near a seed that produces the violation. The seeds
+%% that do so change when the number of steps of a server changes.
 lease_needs_clocks_that_agree_test_() ->
     {timeout, ?TIMEOUT, fun() ->
         ok = peace_dst:reset_stats(),
         Config = long_lease(),
-        {Seed, Result} = first_violation(lists:seq(500, 1300), fun(Seed) ->
+        {Seed, Result} = first_violation(lists:seq(15100, 15900), fun(Seed) ->
             opts(Seed, Config#{clock_drift => 900})
         end),
         ?assertMatch({violation, #{property := linearizable_read}}, maps:get(outcome, Result)),
@@ -455,10 +456,11 @@ no_version_agreement_is_caught_test_() ->
 
 %% This test shows that the suite detects a founder that never holds the
 %% configuration that forms the cluster. The upgrade workload kills servers
-%% while the cluster is formed.
+%% while the cluster is formed. About one seed in three hundred produces the
+%% violation, so the search starts near such a seed.
 founder_without_configuration_is_caught_test_() ->
     {timeout, ?TIMEOUT, fun() ->
-        {_Seed, Result} = first_violation(lists:seq(1, 100), fun(Seed) -> calm(Seed, #{mode => no_config_request}) end),
+        {_Seed, Result} = first_violation(lists:seq(200, 500), fun(Seed) -> calm(Seed, #{mode => no_config_request}) end),
         ?assertMatch({violation, #{property := converged}}, maps:get(outcome, Result))
     end}.
 
@@ -558,13 +560,13 @@ wal_backend_test_() ->
         Stats = #{snapshots := Snapshots} = peace_dst:stats(),
         exercised(Stats),
         ?assert(Snapshots > 0, Stats),
-        %% The storage process encoded snapshots, and a server sent every
-        %% chunk of such an encoding to another server. A transfer from an
-        %% encoder process has another key. Servers stored received
-        %% snapshots from the chunks that they received. See "The form of a
-        %% snapshot" in `peace_storage'.
-        ?assert(maps:get(encodings_adopted, Stats, 0) > 0, Stats),
-        ?assert(maps:get({last_chunks_sent, storage}, Stats, 0) > 0, Stats),
+        %% Servers encoded snapshots one chunk at a time while they handled
+        %% other events, in several chunks for each snapshot. Servers
+        %% stored received snapshots from the chunks that they received.
+        %% See "The form of a snapshot" in `peace_storage'.
+        #{snapshots_streamed := Streamed, stream_chunks := StreamChunks} = Stats,
+        ?assert(Streamed > 0, Stats),
+        ?assert(StreamChunks > 2 * Streamed, Stats),
         ?assert(maps:get(snapshots_stored_as_received, Stats, 0) > 0, Stats),
         %% A kill lost a `learned' entry that was written without a sync,
         %% and the server recovered the entry that the index held before.
@@ -576,7 +578,7 @@ wal_backend_test_() ->
         ?assert(lists:sum([maps:get(crashes, D) || D <- Disk]) > 0)
     end}.
 
-%% Each snapshot takes 20 steps of 2 ms to store, so servers commit and take
+%% Each chunk of a snapshot takes 2 ms to store, so servers commit and take
 %% further snapshots while a snapshot is stored. A snapshot waits for the
 %% snapshot in storage, and a later snapshot replaces a snapshot that waits.
 %% `storage_matches_memory' and the other invariants hold. See
@@ -584,8 +586,8 @@ wal_backend_test_() ->
 slow_snapshot_storage_test_() ->
     {timeout, ?TIMEOUT, fun() ->
         ok = peace_dst:reset_stats(),
-        sweep(lists:seq(1, 60), fun(Seed) -> opts(Seed, #{snapshot_steps => 20}) end),
-        sweep(lists:seq(1, 40), fun(Seed) -> opts(Seed, #{snapshot_steps => 20, servers => 5, churn => true}) end),
+        sweep(lists:seq(1, 60), fun(Seed) -> opts(Seed, #{chunk_ms => 2}) end),
+        sweep(lists:seq(1, 40), fun(Seed) -> opts(Seed, #{chunk_ms => 2, servers => 5, churn => true}) end),
         Stats = peace_dst:stats(),
         exercised(Stats),
         ?assert(maps:get(snapshots_waited, Stats, 0) > 0, Stats),

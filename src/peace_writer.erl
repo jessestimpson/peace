@@ -25,29 +25,31 @@
 %%
 %% == Snapshots ==
 %%
-%% A snapshot is a cast `#snapshot{batch}'. The batch holds only the
-%% snapshot, and it has no sequence number. This process stores the
-%% snapshot in steps, if the backend supports that (see `peace_storage').
-%% Between two steps, this process performs the writes that are in the
-%% mailbox. A large snapshot therefore does not delay the acceptances of
-%% the server. After the snapshot is stored, this process sends
-%% `#snapshot_written{writer}' to the server.
+%% The server sends a snapshot in the form that the backend states (see
+%% `peace_storage'). For the form `stream':
 %%
-%% A backend with the snapshot form `encoded' receives an encoding (see
-%% "The form of a snapshot" in `peace_storage'). If the server sends the
-%% snapshot term, this process encodes the term in chunks of the size of a
-%% transfer chunk, and sends `#snapshot_encoded{}' to the server. The server
-%% sends that encoding to a server that needs the snapshot (see
-%% `peace_transfer'), so the snapshot is encoded once for storage and
-%% transfers. The steps of the snapshot run in `handle_continue/2', after
-%% `handle_cast/2' returns. `gen_server' keeps the message of a callback
-%% until the callback returns, so this process holds the term only while it
-%% encodes the term.
+%% <ol>
+%% <li>The server casts `#stream_begin{}', and `#stream_chunk{}' with the
+%%   first chunk.</li>
+%% <li>This process stores the chunk and sends `#stream_chunk_written{}' to
+%%   the server.</li>
+%% <li>The server casts the next chunk. One chunk is therefore in memory at
+%%   a time, and the snapshot term is not copied to this process.</li>
+%% <li>The server casts `#stream_end{}' after the last chunk. This process
+%%   completes the snapshot and sends `#snapshot_written{}'.</li>
+%% </ol>
 %%
-%% The writes that are performed between two steps were sent after the
+%% This process performs the writes that arrive between two chunks. A large
+%% snapshot therefore does not delay the acceptances of the server.
+%%
+%% For the form `term', the server casts `#snapshot{batch}'. The batch holds
+%% only the snapshot, and it has no sequence number. This process writes the
+%% batch in one call of the backend and sends `#snapshot_written{}'.
+%%
+%% The writes that are performed between two chunks were sent after the
 %% snapshot. `peace_core' guarantees that every index under a snapshot was
 %% written as decided by a write that was sent before the snapshot. Those
-%% writes are performed before the first step, because this process takes
+%% writes are performed before the stream begins, because this process takes
 %% casts from its mailbox in order.
 %%
 %% == Failure ==
@@ -72,8 +74,9 @@
 -include("peace_eta.hrl").
 -include("peace_msg.hrl").
 
--export([start_link/3, write/3, snapshot/3, stop/1, name/1, merge/1]).
--export([init/1, handle_call/3, handle_cast/2, handle_continue/2, handle_info/2, terminate/2]).
+-export([start_link/3, write/3, snapshot/2, stop/1, name/1, merge/1]).
+-export([stream_begin/2, stream_chunk/2, stream_end/3, read_snapshot/2]).
+-export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
 
 %% The time to wait for the storage process of an earlier server process
 %% to stop.
@@ -124,12 +127,35 @@ write(Pid, Seq, Batch) ->
     gen_server:cast(Pid, #write{seq = Seq, batch = Batch}).
 
 %% @doc Sends a snapshot. `Batch' holds only the key `snapshot'.
-%% `ChunkBytes' is the size of a chunk if this process encodes the snapshot.
 %% The storage process answers with `#snapshot_written{}' after the
 %% snapshot is stored.
--spec snapshot(pid(), peace_storage:batch(), pos_integer()) -> ok.
-snapshot(Pid, Batch, ChunkBytes) ->
-    gen_server:cast(Pid, #snapshot{batch = Batch, chunk_bytes = ChunkBytes}).
+-spec snapshot(pid(), peace_storage:batch()) -> ok.
+snapshot(Pid, Batch) ->
+    gen_server:cast(Pid, #snapshot{batch = Batch}).
+
+%% @doc Starts the snapshot at `Index', which arrives as a stream. See
+%% "Snapshots".
+-spec stream_begin(pid(), peace:index()) -> ok.
+stream_begin(Pid, Index) ->
+    gen_server:cast(Pid, #stream_begin{index = Index}).
+
+%% @doc Sends the next chunk of a stream. The storage process answers with
+%% `#stream_chunk_written{}'.
+-spec stream_chunk(pid(), iodata()) -> ok.
+stream_chunk(Pid, Bytes) ->
+    gen_server:cast(Pid, #stream_chunk{bytes = Bytes}).
+
+%% @doc Completes a stream. The storage process answers with
+%% `#snapshot_written{}'.
+-spec stream_end(pid(), non_neg_integer(), non_neg_integer()) -> ok.
+stream_end(Pid, Size, Crc) ->
+    gen_server:cast(Pid, #stream_end{size = Size, crc = Crc}).
+
+%% @doc Reads the stored snapshot at `Position'. The server calls this
+%% function before its first write. See `peace_storage:load_snapshot/3'.
+-spec read_snapshot(pid(), term()) -> peace_storage:snapshot_read().
+read_snapshot(Pid, Position) ->
+    gen_server:call(Pid, {read_snapshot, Position}, infinity).
 
 %% @doc Closes the backend and stops the storage process.
 -spec stop(pid()) -> ok.
@@ -158,18 +184,26 @@ handle_call(stored, _From, {opened, State, Stored}) ->
     {reply, {ok, Stored}, State};
 handle_call(stored, _From, {failed, Reason}) ->
     {stop, normal, {error, Reason}, failed};
+handle_call({read_snapshot, Position}, _From, State = #state{mod = Mod, storage = Storage}) ->
+    {reply, peace_storage:snapshot_read(Mod, Position, Storage), State};
 handle_call(_Other, _From, State) ->
     {reply, {error, unknown_call}, State}.
 
 handle_cast(#write{seq = Seq, batch = Batch}, State) ->
     write_groups(take_writes([{Seq, [Batch]}]), State);
-handle_cast(#snapshot{batch = Batch, chunk_bytes = ChunkBytes}, State) ->
-    {noreply, State, {continue, {snapshot, encode_snapshot(Batch, ChunkBytes, State)}}};
+handle_cast(#snapshot{batch = Batch}, State = #state{mod = Mod, storage = Storage}) ->
+    Written = #snapshot_written{writer = self()},
+    snapshot_result(catch peace_storage:write(Mod, Batch, Storage), Written, State);
+handle_cast(#stream_begin{index = Index}, State = #state{mod = Mod, storage = Storage}) ->
+    snapshot_result(catch peace_storage:snapshot_stream_begin(Mod, Index, Storage), none, State);
+handle_cast(#stream_chunk{bytes = Bytes}, State = #state{mod = Mod, storage = Storage}) ->
+    Written = #stream_chunk_written{writer = self()},
+    snapshot_result(catch peace_storage:snapshot_stream_chunk(Mod, Bytes, Storage), Written, State);
+handle_cast(#stream_end{size = Size, crc = Crc}, State = #state{mod = Mod, storage = Storage}) ->
+    Written = #snapshot_written{writer = self()},
+    snapshot_result(catch peace_storage:snapshot_stream_end(Mod, Size, Crc, Storage), Written, State);
 handle_cast(_Other, State) ->
     {noreply, State}.
-
-handle_continue({snapshot, Batch}, State = #state{mod = Mod, storage = Storage}) ->
-    snapshot_step(catch peace_storage:snapshot_begin(Mod, Batch, Storage), State).
 
 handle_info(_Other, State) ->
     {noreply, State}.
@@ -180,39 +214,14 @@ terminate(_Reason, #state{mod = Mod, storage = Storage}) ->
 terminate(_Reason, _State) ->
     ok.
 
-%% Encodes the snapshot term of `Batch' for a backend with the form
-%% `encoded', and sends the encoding to the server. See "Snapshots".
-encode_snapshot(Batch = #{snapshot := {_Index, {encoded, _Chunks, _Size, _Crc}}}, _ChunkBytes, _State) ->
-    Batch;
-encode_snapshot(Batch = #{snapshot := {Index, Snapshot}}, ChunkBytes, State) ->
-    #state{server = Server, mod = Mod} = State,
-    case peace_storage:snapshot_form(Mod) of
-        encoded ->
-            Encoded = peace_chunks:encoded(Snapshot, ChunkBytes),
-            Server ! #snapshot_encoded{writer = self(), index = Index, encoded = Encoded},
-            Batch#{snapshot => {Index, Encoded}};
-        _TermOrAny ->
-            Batch
-    end;
-encode_snapshot(Batch, _ChunkBytes, _State) ->
-    Batch.
-
-%% Handles the result of one step of a snapshot. Before the next step, this
-%% function performs the writes that are in the mailbox.
-snapshot_step({done, Storage}, State = #state{server = Server}) ->
-    Server ! #snapshot_written{writer = self()},
+%% Handles the result of a call of the backend for a snapshot, and sends
+%% `Report' to the server.
+snapshot_result({ok, Storage}, Report, State = #state{server = Server}) ->
+    _ = Report =:= none orelse (Server ! Report),
     {noreply, State#state{storage = Storage}};
-snapshot_step({more, Storage}, State = #state{mod = Mod}) ->
-    case write_groups(take_writes([]), State#state{storage = Storage}) of
-        {noreply, AfterWrites = #state{storage = StorageAfterWrites}} ->
-            Step = (catch peace_storage:snapshot_continue(Mod, StorageAfterWrites)),
-            snapshot_step(Step, AfterWrites);
-        Stop ->
-            Stop
-    end;
-snapshot_step({error, Reason}, State) ->
+snapshot_result({error, Reason}, _Report, State) ->
     {stop, {shutdown, {storage_failed, Reason}}, State};
-snapshot_step({'EXIT', Reason}, State) ->
+snapshot_result({'EXIT', Reason}, _Report, State) ->
     {stop, {shutdown, {storage_failed, Reason}}, State}.
 
 %% Calls the backend once for each group, in order, and reports each group
@@ -257,9 +266,7 @@ add_write(Seq, Batch = #{snapshot := _}, ReversedGroups) ->
 add_write(Seq, Batch, ReversedGroups = [{_LastSeq, [#{snapshot := _}]} | _Earlier]) ->
     [{Seq, [Batch]} | ReversedGroups];
 add_write(Seq, Batch, [{_LastSeq, Batches} | Earlier]) ->
-    [{Seq, [Batch | Batches]} | Earlier];
-add_write(Seq, Batch, []) ->
-    [{Seq, [Batch]}].
+    [{Seq, [Batch | Batches]} | Earlier].
 
 groups_in_sent_order([], Groups) ->
     Groups;

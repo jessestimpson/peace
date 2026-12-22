@@ -1,7 +1,7 @@
 %% @doc Durable storage in a write-ahead log.
 %%
 %% Args: `#{dir := file:name_all()}'. Each server has one directory below
-%% `dir', named after the server. The optional key `checkpoint_chunk_bytes'
+%% `dir', named after the server. The optional key `checkpoint_sync_bytes'
 %% is the size of a chunk of a checkpoint. The default is 1048576.
 %%
 %% == Files ==
@@ -24,11 +24,9 @@
 %%
 %% <ol>
 %% <li>The backend writes the encoded snapshot to a temporary file, as one
-%%   record for each chunk of `checkpoint_chunk_bytes' bytes. The backend
-%%   syncs the file after each chunk. The snapshot form of this backend is
-%%   `encoded' (see `peace_storage'), so the snapshot arrives encoded and
-%%   the backend divides the encoding into chunks. A snapshot term, from a
-%%   caller other than `peace_writer', is encoded here.</li>
+%%   record for each chunk that it receives. The snapshot form of this
+%%   backend is `stream' (see `peace_storage'). The backend syncs the file
+%%   each time it has written `checkpoint_sync_bytes' bytes.</li>
 %% <li>The backend writes one last record with the promised epoch and the
 %%   entries above the snapshot, and syncs the file.</li>
 %% <li>The backend renames the temporary file to `G+1.ckpt' and syncs the
@@ -43,21 +41,17 @@
 %%
 %% == Writes during a checkpoint ==
 %%
-%% `snapshot_begin/2' performs the first part of step 1.
-%% `snapshot_continue/1' writes one chunk for each call, and performs steps
-%% 2 to 5 in the last call. `peace_writer' calls `write/2' between these
-%% calls. Such a write appends to `G.wal', as before the checkpoint. The
-%% last record of the checkpoint holds the promised epoch and the entries as
-%% of step 2, so the checkpoint includes these writes. A checkpoint of a
-%% large snapshot therefore delays another write by the time to write and
-%% sync one chunk. There are two exceptions: `snapshot_begin/2' encodes the
-%% whole snapshot if it is given a term (see `peace_chunks'), and the last
-%% call writes every entry above the snapshot.
+%% `snapshot_stream_begin/2' and `snapshot_stream_chunk/2' perform step 1,
+%% and `snapshot_stream_end/3' performs steps 2 to 5. `peace_writer' calls
+%% `write/2' between these calls. Such a write appends to `G.wal', as before
+%% the checkpoint. The last record of the checkpoint holds the promised epoch
+%% and the entries as of step 2, so the checkpoint includes these writes. A
+%% checkpoint of a large snapshot therefore delays another write by the time
+%% to write and sync one chunk, except that the last call writes every entry
+%% above the snapshot.
 %%
 %% A crash before step 3 leaves generation `G', with every write that was
 %% made during the checkpoint.
-%%
-%% `write/2' with a snapshot performs the whole checkpoint in one call.
 %%
 %% == Records ==
 %%
@@ -95,11 +89,9 @@
 %% <ul>
 %% <li>Every checkpoint contains the whole snapshot, so every snapshot
 %%   rewrites the whole machine state.</li>
-%% <li>The backend holds the encoded snapshot in memory while it writes the
-%%   checkpoint (see `peace_chunks').</li>
-%% <li>`open/2' reads the checkpoint one record at a time and appends each
-%%   chunk of the snapshot to one binary. It then decodes that binary, so
-%%   the encoding and the decoded snapshot are in memory together.</li>
+%% <li>The checkpoint is read twice at a restart. `open/2' checks every
+%%   record, and the server then reads the snapshot with
+%%   `snapshot_read/2'.</li>
 %% <li>`open/2' reads the whole log into memory.</li>
 %% <li>The last call of a checkpoint writes every entry above the snapshot
 %%   in one record.</li>
@@ -112,13 +104,14 @@
 
 -behaviour(peace_storage).
 
--export([open/2, write/2, close/1, snapshot_begin/2, snapshot_continue/1, snapshot_form/0]).
+-export([open/2, write/2, close/1, snapshot_form/0]).
+-export([snapshot_stream_begin/2, snapshot_stream_chunk/2, snapshot_stream_end/3, snapshot_read/2]).
 
 -include("peace_eta.hrl").
 
 -define(HEADER, <<"peacewal", 1:32>>).
 -define(MARKER, 16#70656163).
--define(CHUNK_BYTES, 1048576).
+-define(SYNC_BYTES, 1048576).
 
 %% The promised epoch, the `meta' and the entries above the snapshot that
 %% the files of the generation hold.
@@ -134,10 +127,11 @@
     tmp_path :: file:filename_all(),
     tmp_fd :: file:io_device(),
     index :: peace:index(),
-    %% The chunks of the encoded snapshot that are not yet written, and the
-    %% size of the encoded snapshot in bytes. See `peace_chunks'.
-    chunks :: [iodata()],
-    size :: non_neg_integer()
+    %% The size and the CRC of the chunks that were written, and the number
+    %% of bytes that were written since the last sync.
+    size = 0 :: non_neg_integer(),
+    crc = erlang:crc32(<<>>) :: non_neg_integer(),
+    unsynced = 0 :: non_neg_integer()
 }).
 
 -record(wal, {
@@ -147,7 +141,8 @@
     generation :: non_neg_integer(),
     log_fd :: file:io_device(),
     contents :: #contents{},
-    chunk_bytes :: pos_integer(),
+    %% The number of bytes of a checkpoint that are written before a sync.
+    sync_bytes :: pos_integer(),
     checkpoint :: undefined | #checkpoint{}
 }).
 
@@ -220,7 +215,7 @@ open_generation(Dir, Generation, OtherFiles, Args) ->
             generation = Generation,
             log_fd = LogFd,
             contents = Contents,
-            chunk_bytes = maps:get(checkpoint_chunk_bytes, Args, ?CHUNK_BYTES)
+            sync_bytes = maps:get(checkpoint_sync_bytes, Args, ?SYNC_BYTES)
         },
         {ok, Wal, stored(Contents, Snapshot)}
     end.
@@ -241,7 +236,7 @@ read_checkpoint(Dir, Generation) ->
     Path = generation_file(Dir, Generation, ".ckpt"),
     case file:open(Path, [read, raw, binary]) of
         {ok, Fd} ->
-            try read_checkpoint_fd(Fd) of
+            try read_checkpoint_fd(Path, Fd) of
                 {ok, Contents, Snapshot} ->
                     {ok, Contents, Snapshot};
                 damaged ->
@@ -255,10 +250,10 @@ read_checkpoint(Dir, Generation) ->
             {error, {damaged_checkpoint, Path, Reason}}
     end.
 
-read_checkpoint_fd(Fd) ->
+read_checkpoint_fd(Path, Fd) ->
     case file:read(Fd, byte_size(?HEADER)) of
         {ok, ?HEADER} ->
-            read_checkpoint_records(Fd, <<>>);
+            check_checkpoint_records(Path, Fd, 0);
         {ok, _Damaged} ->
             damaged;
         eof ->
@@ -267,33 +262,52 @@ read_checkpoint_fd(Fd) ->
             {error, Reason}
     end.
 
-%% Reads the records of a checkpoint one at a time. `Encoding' holds the
-%% chunks of the snapshot that were read, joined. The runtime system extends
-%% a binary that is appended to in a loop without copying it, so the chunks
-%% are not held twice before the decode. The last record must end at the
-%% end of the file.
-%%
-%% A checkpoint whose last record has no `meta' was written by a version of
-%% this module without `meta'. A checkpoint that holds the snapshot in one
-%% record, and no chunk, was written by an earlier version of this module.
-read_checkpoint_records(Fd, Encoding) ->
+%% Checks every record of a checkpoint, one at a time, and returns the last
+%% record and the position of the first chunk. `Size' is the number of bytes
+%% of the chunks that were read. The chunks are not kept: the server reads
+%% them again with `snapshot_read/2'. The last record must end at the end of
+%% the file.
+check_checkpoint_records(Path, Fd, Size) ->
     case read_record(Fd) of
         {ok, {chunk, Chunk}} ->
-            read_checkpoint_records(Fd, <<Encoding/binary, Chunk/binary>>);
+            check_checkpoint_records(Path, Fd, Size + byte_size(Chunk));
         {ok, {checkpoint, Promised, Index, Size, Entries, Meta}} ->
             Contents = #contents{promised = Promised, meta = Meta, entries = Entries},
-            at_end(Fd, fun() -> read_snapshot(Encoding, Index, Size, Contents) end);
-        {ok, {checkpoint, Promised, Index, Size, Entries}} ->
-            Contents = #contents{promised = Promised, meta = undefined, entries = Entries},
-            at_end(Fd, fun() -> read_snapshot(Encoding, Index, Size, Contents) end);
-        {ok, {Promised, Snapshot, Entries}} when Encoding =:= <<>> ->
-            Contents = #contents{promised = Promised, meta = undefined, entries = Entries},
-            at_end(Fd, fun() -> {ok, Contents, Snapshot} end);
+            at_end(Fd, {ok, Contents, stored_snapshot(Path, Index)});
         {error, Reason} ->
             {error, Reason};
         _ ->
             damaged
     end.
+
+%% The position of a chunk is the path of the checkpoint and the offset of
+%% the record of the chunk.
+stored_snapshot(Path, Index) ->
+    {Index, {stream, {Path, byte_size(?HEADER)}}}.
+
+%% @doc Returns the chunk at a position of the checkpoint. The server calls
+%% this function after `open/2' and before its first write, so the
+%% checkpoint still exists.
+snapshot_read({Path, Offset}, _Wal) ->
+    case file:open(Path, [read, raw, binary]) of
+        {ok, Fd} ->
+            try
+                {ok, Offset} = file:position(Fd, Offset),
+                read_chunk(Path, Fd, read_record(Fd))
+            after
+                file:close(Fd)
+            end;
+        {error, Reason} ->
+            {error, {read, Path, Reason}}
+    end.
+
+read_chunk(Path, Fd, {ok, {chunk, Chunk}}) ->
+    {ok, Next} = file:position(Fd, cur),
+    {chunk, Chunk, {Path, Next}};
+read_chunk(_Path, _Fd, {ok, _LastRecord}) ->
+    done;
+read_chunk(Path, _Fd, Damaged) ->
+    {error, {damaged_checkpoint, Path, Damaged}}.
 
 %% The number of bytes after the position of `Fd'. A damaged length field
 %% can hold any number, and `file:read/2' allocates the number of bytes
@@ -304,11 +318,11 @@ remaining_bytes(Fd) ->
     {ok, Position} = file:position(Fd, Position),
     End - Position.
 
-%% Calls `Fun' if no byte follows the last record.
-at_end(Fd, Fun) ->
+%% Returns `Result' if no byte follows the last record.
+at_end(Fd, Result) ->
     case file:read(Fd, 1) of
         eof ->
-            Fun();
+            Result;
         {ok, _Byte} ->
             damaged;
         {error, Reason} ->
@@ -329,19 +343,6 @@ read_record(Fd) ->
         {error, Reason} ->
             {error, Reason};
         _ ->
-            damaged
-    end.
-
-read_snapshot(Encoding, Index, Size, Contents) ->
-    try
-        case byte_size(Encoding) =:= Size of
-            true ->
-                {ok, Contents, {Index, binary_to_term(Encoding)}};
-            false ->
-                damaged
-        end
-    catch
-        error:badarg ->
             damaged
     end.
 
@@ -406,11 +407,8 @@ stored(#contents{promised = Promised, meta = Meta, entries = Entries}, Snapshot)
     Stored = #{entries => Entries, promised => Promised, meta => Meta, snapshot => Snapshot},
     maps:filter(fun(_Key, Value) -> Value =/= undefined end, Stored).
 
-write(#{snapshot := _}, #wal{checkpoint = #checkpoint{}}) ->
-    {error, checkpoint_in_progress};
-write(Batch = #{snapshot := _}, Wal = #wal{contents = Contents}) ->
-    Begun = snapshot_begin(Batch, Wal#wal{contents = apply_batch(Batch, Contents)}),
-    finish_checkpoint(Begun);
+write(#{snapshot := _}, _Wal) ->
+    {error, snapshot_in_batch};
 write(Batch, Wal) when map_size(Batch) =:= 0 ->
     {ok, Wal};
 write(Batch, Wal = #wal{io_mod = IoMod, log_fd = LogFd, contents = Contents}) ->
@@ -427,14 +425,6 @@ write(Batch, Wal = #wal{io_mod = IoMod, log_fd = LogFd, contents = Contents}) ->
             {error, {write, Reason}}
     end.
 
-%% Performs the rest of a checkpoint in one call.
-finish_checkpoint({more, Wal}) ->
-    finish_checkpoint(snapshot_continue(Wal));
-finish_checkpoint({done, Wal}) ->
-    {ok, Wal};
-finish_checkpoint({error, Reason}) ->
-    {error, Reason}.
-
 %% A record that is written without a sync is covered by the sync of the
 %% next record, because the sync covers the file.
 sync_unless_deferred(#{sync := false}, _IoMod, _LogFd) ->
@@ -446,46 +436,71 @@ close(#wal{log_fd = LogFd}) ->
     _ = file:close(LogFd),
     ok.
 
-%% @doc Starts a checkpoint. See "Files" and "Writes during a checkpoint"
-%% in the module documentation. The result `more' means that
-%% `snapshot_continue/1' must be called.
-snapshot_begin(#{snapshot := _}, #wal{checkpoint = #checkpoint{}}) ->
-    {error, checkpoint_in_progress};
-snapshot_begin(#{snapshot := {Index, Snapshot}}, Wal) ->
-    #wal{dir = Dir, io_mod = IoMod, generation = Generation, chunk_bytes = ChunkBytes} = Wal,
+%% Creates the temporary file of the next generation.
+start_checkpoint(Index, #wal{dir = Dir, io_mod = IoMod, generation = Generation}) ->
     TmpPath = generation_file(Dir, Generation + 1, ".ckpt.tmp"),
     try
         {ok, TmpFd} = io_open(IoMod, TmpPath, [write, raw, binary]),
         ok = io_write(IoMod, TmpFd, ?HEADER),
-        {Chunks, Size} = checkpoint_chunks(Snapshot, ChunkBytes),
-        Checkpoint = #checkpoint{
+        {ok, #checkpoint{
             generation = Generation + 1,
             tmp_path = TmpPath,
             tmp_fd = TmpFd,
-            index = Index,
-            chunks = Chunks,
-            size = Size
-        },
-        {more, Wal#wal{checkpoint = Checkpoint}}
+            index = Index
+        }}
     catch
         error:{badmatch, Error} ->
             {error, {checkpoint, Error}}
     end.
 
-%% @doc Writes the next chunk of the checkpoint. The call after the last
-%% chunk completes the checkpoint and returns `done'.
-%%
-%% Each chunk is synced in the call that writes it, so that the sync of the
-%% last call does not cover the whole snapshot.
-snapshot_continue(Wal = #wal{checkpoint = #checkpoint{chunks = [Chunk | Chunks]}}) ->
-    #wal{io_mod = IoMod, checkpoint = Checkpoint = #checkpoint{tmp_fd = TmpFd}} = Wal,
-    Written = io_write(IoMod, TmpFd, encode_record({chunk, iolist_to_binary(Chunk)})),
-    Synced = io_sync(IoMod, TmpFd),
-    Remaining = Checkpoint#checkpoint{chunks = Chunks},
-    chunk_write_result(Written, Synced, Wal#wal{checkpoint = Remaining});
-snapshot_continue(Wal = #wal{dir = Dir, io_mod = IoMod, checkpoint = Checkpoint}) ->
+%% @doc Starts a checkpoint whose snapshot arrives as a stream.
+snapshot_stream_begin(_Index, #wal{checkpoint = #checkpoint{}}) ->
+    {error, checkpoint_in_progress};
+snapshot_stream_begin(Index, Wal) ->
+    case start_checkpoint(Index, Wal) of
+        {ok, Checkpoint} ->
+            {ok, Wal#wal{checkpoint = Checkpoint}};
+        {error, Reason} ->
+            {error, Reason}
+    end.
+
+%% @doc Writes the next chunk of the snapshot as one record. The file is
+%% synced when `checkpoint_sync_bytes' bytes are not synced, so that no
+%% sync covers many more bytes than that.
+snapshot_stream_chunk(Chunk, Wal = #wal{io_mod = IoMod, checkpoint = Checkpoint}) ->
+    #checkpoint{tmp_fd = TmpFd, size = Size, crc = Crc, unsynced = Unsynced} = Checkpoint,
+    Bytes = iolist_to_binary(Chunk),
+    Written = io_write(IoMod, TmpFd, encode_record({chunk, Bytes})),
+    {Synced, StillUnsynced} = sync_stream(Unsynced + byte_size(Bytes), Wal),
+    case {Written, Synced} of
+        {ok, ok} ->
+            {ok, Wal#wal{
+                checkpoint = Checkpoint#checkpoint{
+                    size = Size + byte_size(Bytes),
+                    crc = erlang:crc32(Crc, Bytes),
+                    unsynced = StillUnsynced
+                }
+            }};
+        Failed ->
+            {error, {checkpoint, Failed}}
+    end.
+
+sync_stream(Unsynced, #wal{sync_bytes = SyncBytes}) when Unsynced < SyncBytes ->
+    {ok, Unsynced};
+sync_stream(_Unsynced, #wal{io_mod = IoMod, checkpoint = #checkpoint{tmp_fd = TmpFd}}) ->
+    {io_sync(IoMod, TmpFd), 0}.
+
+%% @doc Completes the checkpoint of a stream. `Size' and `Crc' are those of
+%% the whole encoding.
+snapshot_stream_end(Size, Crc, Wal = #wal{checkpoint = #checkpoint{size = Size, crc = Crc}}) ->
+    complete_checkpoint(Wal);
+snapshot_stream_end(_Size, _Crc, _Wal) ->
+    {error, {checkpoint, incomplete_stream}}.
+
+%% Performs steps 2 to 5 of "Files" in the module documentation.
+complete_checkpoint(Wal = #wal{dir = Dir, io_mod = IoMod, checkpoint = Checkpoint}) ->
     #wal{generation = OldGeneration, log_fd = OldLogFd, contents = OldContents} = Wal,
-    #checkpoint{generation = Generation, tmp_path = TmpPath, tmp_fd = TmpFd, chunks = []} =
+    #checkpoint{generation = Generation, tmp_path = TmpPath, tmp_fd = TmpFd} =
         Checkpoint,
     Contents = contents_above_checkpoint(OldContents, Checkpoint),
     try
@@ -498,7 +513,7 @@ snapshot_continue(Wal = #wal{dir = Dir, io_mod = IoMod, checkpoint = Checkpoint}
         _ = file:close(OldLogFd),
         _ = file:delete(generation_file(Dir, OldGeneration, ".wal")),
         _ = file:delete(generation_file(Dir, OldGeneration, ".ckpt")),
-        {done, Wal#wal{
+        {ok, Wal#wal{
             generation = Generation,
             log_fd = LogFd,
             contents = Contents,
@@ -509,23 +524,9 @@ snapshot_continue(Wal = #wal{dir = Dir, io_mod = IoMod, checkpoint = Checkpoint}
             {error, {checkpoint, Error}}
     end.
 
-%% The chunks of the checkpoint of a snapshot. An encoded snapshot is
-%% divided into chunks of the size of a checkpoint chunk, and is not
-%% encoded again. See "The form of a snapshot" in `peace_storage'.
-checkpoint_chunks({encoded, Chunks, Size, _Crc}, ChunkBytes) ->
-    {peace_chunks:rechunk(Chunks, ChunkBytes), Size};
-checkpoint_chunks(Snapshot, ChunkBytes) ->
-    peace_chunks:encode(Snapshot, ChunkBytes).
-
-%% @doc A snapshot is stored in the encoded form. See "The form of a
-%% snapshot" in `peace_storage'.
+%% @doc See "The form of a snapshot" in `peace_storage'.
 snapshot_form() ->
-    encoded.
-
-chunk_write_result(ok, ok, Wal) ->
-    {more, Wal};
-chunk_write_result(Written, Synced, _Wal) ->
-    {error, {checkpoint, {Written, Synced}}}.
+    stream.
 
 contents_above_checkpoint(Contents = #contents{entries = Entries}, #checkpoint{index = Index}) ->
     IsAbove = fun(EntryIndex, _Entry) -> EntryIndex > Index end,

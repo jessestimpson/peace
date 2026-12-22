@@ -43,10 +43,11 @@
 %% a backend returns after an open exactly what was written.
 -module(peace_storage).
 
--export([open/3, write/3, close/2, snapshot_begin/3, snapshot_continue/2]).
--export([snapshot_form/1, for_backend/2, snapshot_term/1]).
+-export([open/3, write/3, close/2, snapshot_form/1]).
+-export([snapshot_stream_begin/3, snapshot_stream_chunk/3, snapshot_stream_end/4]).
+-export([snapshot_read/3, load_snapshot/3]).
 
--export_type([storage/0, stored/0, batch/0, meta/0, snapshot_form/0]).
+-export_type([storage/0, stored/0, batch/0, meta/0, snapshot_form/0, snapshot_read/0]).
 
 -type storage() :: {module(), Args :: term()}.
 
@@ -84,7 +85,7 @@
     promised => peace:epoch(),
     meta => meta(),
     entries => #{peace:index() => peace_core:entry()},
-    snapshot => {peace:index(), peace_core:snapshot()}
+    snapshot => {peace:index(), peace_core:snapshot() | {stream, Position :: term()}}
 }.
 
 %% One atomic write. Any key may be absent.
@@ -105,57 +106,57 @@
 %% `peace_writer' calls the backend. It may merge several batches into one
 %% call.
 %%
-%% == Snapshots in steps ==
-%%
-%% A backend may export `snapshot_begin/2' and `snapshot_continue/1'.
-%% `peace_writer' then stores a snapshot with one call to
-%% `snapshot_begin/2' and calls to `snapshot_continue/1' until the result is
-%% `done'. `peace_writer' calls `write/2' between these calls, with batches
-%% that have no snapshot. The backend must:
-%%
-%% <ul>
-%% <li>keep the stored snapshot and every stored entry until the call that
-%%   returns `done', and</li>
-%% <li>in that call, replace the snapshot and delete every entry at or below
-%%   the index of the snapshot, and keep the promised epoch and the entries
-%%   above that index that were written since `snapshot_begin/2'.</li>
-%% </ul>
-%%
-%% A backend without these functions receives the snapshot in a batch, with
-%% `write/2'.
-%%
 %% == The form of a snapshot ==
 %%
-%% The snapshot of a batch is either the snapshot term or an encoding of
-%% the term from `peace_chunks' (`peace_chunks:encoded()'). A backend may
-%% export `snapshot_form/0' to state the form that it receives:
+%% A backend may export `snapshot_form/0' to state the form in which it
+%% receives a snapshot:
 %%
 %% <ul>
-%% <li>`term': the backend receives the term. This is the form when the
-%%   backend does not export `snapshot_form/0'. This module decodes an
-%%   encoded snapshot before it calls the backend.</li>
-%% <li>`encoded': the backend receives an encoding. `peace_writer' encodes
-%%   a snapshot term before it calls the backend, and sends the encoding to
-%%   the server, which uses it for transfers (see `peace_transfer').</li>
-%% <li>`any': the backend receives the form that the server sent. Neither
-%%   module converts the snapshot.</li>
+%% <li>`term': the backend receives the snapshot term in a batch, with
+%%   `write/2'. This is the form when the backend does not export
+%%   `snapshot_form/0'. The term is copied to the storage process, and no
+%%   other write is performed until `write/2' returns.</li>
+%% <li>`stream': the backend receives the encoding of `peace_snapshot', one
+%%   chunk at a time. No batch holds a snapshot.</li>
 %% </ul>
 %%
-%% `peace_server' sends a snapshot that it received from another server as
-%% the encoding that it received. A backend with the form `encoded' or
-%% `any' then stores that snapshot without encoding it again.
+%% == Snapshots as a stream ==
 %%
-%% `open/2' always returns the snapshot term.
+%% A backend with the form `stream' exports these functions:
+%%
+%% <ul>
+%% <li>`snapshot_stream_begin/2' starts a snapshot at an index.</li>
+%% <li>`snapshot_stream_chunk/2' stores the next chunk.</li>
+%% <li>`snapshot_stream_end/3' receives the size and the CRC of the encoding.
+%%   This call replaces the stored snapshot and deletes every entry at or
+%%   below the index of the snapshot. It keeps the promised epoch and the
+%%   entries above that index that were written since
+%%   `snapshot_stream_begin/2'.</li>
+%% <li>`snapshot_read/2' returns the bytes of the stored snapshot at a
+%%   position, and the next position.</li>
+%% </ul>
+%%
+%% `peace_writer' calls `write/2' between these calls. The backend keeps the
+%% stored snapshot and every stored entry until `snapshot_stream_end/3' is
+%% called.
+%%
+%% `open/2' of such a backend returns `{stream, Position}' in place of the
+%% snapshot term. The server then reads the bytes with `snapshot_read/2' from
+%% `Position' on, before its first write, and decodes them one chunk at a
+%% time. See `load_snapshot/3'.
 -type batch() :: #{
     promised => peace:epoch(),
     %% Replaces the stored `meta'.
     meta => meta(),
     entries => [{peace:index(), peace_core:entry()}],
-    snapshot => {peace:index(), peace_core:snapshot() | peace_chunks:encoded()},
+    snapshot => {peace:index(), peace_core:snapshot()},
     sync => boolean()
 }.
 
--type snapshot_form() :: term | encoded | any.
+-type snapshot_form() :: term | stream.
+
+%% The bytes at a position of a stored snapshot, and the next position.
+-type snapshot_read() :: {chunk, binary(), Position :: term()} | done | {error, term()}.
 
 %% An `{error, Reason}' result, or an exception, means that the backend
 %% cannot guarantee the data. `peace_server' then stops and is not
@@ -166,12 +167,21 @@
     {ok, State :: term()} | {error, term()}.
 -callback close(State :: term()) ->
     ok.
--callback snapshot_begin(batch(), State :: term()) ->
-    {more | done, State :: term()} | {error, term()}.
--callback snapshot_continue(State :: term()) ->
-    {more | done, State :: term()} | {error, term()}.
 -callback snapshot_form() -> snapshot_form().
--optional_callbacks([snapshot_begin/2, snapshot_continue/1, snapshot_form/0]).
+-callback snapshot_stream_begin(peace:index(), State :: term()) ->
+    {ok, State :: term()} | {error, term()}.
+-callback snapshot_stream_chunk(iodata(), State :: term()) ->
+    {ok, State :: term()} | {error, term()}.
+-callback snapshot_stream_end(Size :: non_neg_integer(), Crc :: non_neg_integer(), State :: term()) ->
+    {ok, State :: term()} | {error, term()}.
+-callback snapshot_read(Position :: term(), State :: term()) -> snapshot_read().
+-optional_callbacks([
+    snapshot_form/0,
+    snapshot_stream_begin/2,
+    snapshot_stream_chunk/2,
+    snapshot_stream_end/3,
+    snapshot_read/2
+]).
 
 -spec open(module(), peace:server_id(), term()) -> {ok, term(), stored()} | {error, term()}.
 open(Mod, ServerId, Args) ->
@@ -179,19 +189,7 @@ open(Mod, ServerId, Args) ->
 
 -spec write(module(), batch(), term()) -> {ok, term()} | {error, term()}.
 write(Mod, Batch, State) ->
-    Mod:write(for_backend(Mod, Batch), State).
-
-%% @doc Starts to store the snapshot of `Batch'. A backend that does not
-%% store a snapshot in steps stores the snapshot in this call.
--spec snapshot_begin(module(), batch(), term()) -> {more | done, term()} | {error, term()}.
-snapshot_begin(Mod, Batch0, State) ->
-    Batch = for_backend(Mod, Batch0),
-    case erlang:function_exported(Mod, snapshot_begin, 2) of
-        true ->
-            Mod:snapshot_begin(Batch, State);
-        false ->
-            snapshot_in_one_write(Mod, Batch, State)
-    end.
+    Mod:write(Batch, State).
 
 %% @doc The form of a snapshot that the backend `Mod' receives. See "The
 %% form of a snapshot".
@@ -205,38 +203,54 @@ snapshot_form(Mod) ->
             term
     end.
 
-%% @doc Returns `Batch' with the snapshot in the form that the backend `Mod'
-%% receives. Converts only an encoded snapshot for a backend with the form
-%% `term'.
--spec for_backend(module(), batch()) -> batch().
-for_backend(Mod, Batch = #{snapshot := {Index, Encoded = {encoded, _, _, _}}}) ->
-    case snapshot_form(Mod) of
-        term ->
-            Batch#{snapshot => {Index, snapshot_term(Encoded)}};
-        _EncodedOrAny ->
-            Batch
+-spec snapshot_stream_begin(module(), peace:index(), term()) -> {ok, term()} | {error, term()}.
+snapshot_stream_begin(Mod, Index, State) ->
+    Mod:snapshot_stream_begin(Index, State).
+
+-spec snapshot_stream_chunk(module(), iodata(), term()) -> {ok, term()} | {error, term()}.
+snapshot_stream_chunk(Mod, Chunk, State) ->
+    Mod:snapshot_stream_chunk(Chunk, State).
+
+-spec snapshot_stream_end(module(), non_neg_integer(), non_neg_integer(), term()) ->
+    {ok, term()} | {error, term()}.
+snapshot_stream_end(Mod, Size, Crc, State) ->
+    Mod:snapshot_stream_end(Size, Crc, State).
+
+-spec snapshot_read(module(), term(), term()) -> snapshot_read().
+snapshot_read(Mod, Position, State) ->
+    Mod:snapshot_read(Position, State).
+
+%% @doc Returns `Stored' with the snapshot term in place of
+%% `{stream, Position}'. `Read' returns the bytes at a position. One chunk of
+%% the encoding is in memory at a time.
+-spec load_snapshot(fun((term()) -> snapshot_read()), peace_machine:machine(), stored()) ->
+    {ok, stored()} | {error, term()}.
+load_snapshot(Read, Machine, Stored = #{snapshot := {Index, {stream, Position}}}) ->
+    case read_and_decode(Read, Position, peace_snapshot:decoder(Machine)) of
+        {ok, Snapshot} ->
+            {ok, Stored#{snapshot := {Index, Snapshot}}};
+        damaged ->
+            {error, {damaged_snapshot, Index}};
+        {error, Reason} ->
+            {error, Reason}
     end;
-for_backend(_Mod, Batch) ->
-    Batch.
+load_snapshot(_Read, _Machine, Stored) ->
+    {ok, Stored}.
 
-%% @doc The snapshot term of a snapshot in either form.
--spec snapshot_term(peace_core:snapshot() | peace_chunks:encoded()) -> peace_core:snapshot().
-snapshot_term({encoded, Chunks, _Size, _Crc}) ->
-    peace_chunks:decode(Chunks);
-snapshot_term(Snapshot) ->
-    Snapshot.
-
-snapshot_in_one_write(Mod, Batch, State) ->
-    case Mod:write(Batch, State) of
-        {ok, WrittenState} ->
-            {done, WrittenState};
+read_and_decode(Read, Position, Decoder) ->
+    case Read(Position) of
+        {chunk, Bytes, Next} ->
+            case peace_snapshot:add(Bytes, Decoder) of
+                {ok, Added} ->
+                    read_and_decode(Read, Next, Added);
+                damaged ->
+                    damaged
+            end;
+        done ->
+            peace_snapshot:finish(Decoder);
         {error, Reason} ->
             {error, Reason}
     end.
-
--spec snapshot_continue(module(), term()) -> {more | done, term()} | {error, term()}.
-snapshot_continue(Mod, State) ->
-    Mod:snapshot_continue(State).
 
 -spec close(module(), term()) -> ok.
 close(Mod, State) ->

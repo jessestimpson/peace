@@ -30,7 +30,7 @@
 %% The optional argument `-peace_kv_node snapshot_interval N' sets the
 %% `snapshot_interval' option. The optional argument
 %% `-peace_kv_node chunk_bytes N' sets the `snapshot_chunk_bytes' option and
-%% the `checkpoint_chunk_bytes' option of the write-ahead log. The Jepsen
+%% the `checkpoint_sync_bytes' option of the write-ahead log. The Jepsen
 %% test uses small values, so that servers send and store snapshots in
 %% several chunks during a run.
 %%
@@ -81,7 +81,7 @@ start() ->
     Chunks = lists:append([
         [
             {snapshot_chunk_bytes, list_to_integer(B)},
-            {storage, {peace_storage_wal, #{dir => Dir, checkpoint_chunk_bytes => list_to_integer(B)}}}
+            {storage, {peace_storage_wal, #{dir => Dir, checkpoint_sync_bytes => list_to_integer(B)}}}
         ]
      || B <- args(chunk_bytes)
     ]),
