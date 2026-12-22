@@ -230,6 +230,23 @@ scope depends on the results of milestone 1.
             state in parts, with a default for a map. Encode in the server
             process one chunk at a time. Send transfers from the checkpoint
             file and receive them into a file.
+            - [x] Machine callbacks, and an encoder and a decoder that
+                  handle one part at a time (`peace_snapshot`). Done on
+                  2026-12-22. The server does not use them yet. Peak memory
+                  above an empty node, one run outside a cluster, in MB:
+
+                  | State, 1000 MB encoded | State alone | Encode by parts to a file | Decode by parts from a file |
+                  |---|---|---|---|
+                  | 64 KB binaries | 1,002 | 1,323 | 1,222 |
+                  | 1 KB binaries | 1,143 | 1,450 | 1,497 |
+                  | small tuples | 2,607 | 8,470 | 6,955 |
+
+                  For small tuples the garbage collection of the process
+                  heap sets the peak. 3,000,000 updates of that state
+                  without a snapshot reached 9,490 MB. Only a state outside
+                  the process heap avoids this.
+            - [ ] Write and read checkpoints by parts.
+            - [ ] Send transfers from a file and receive them into a file.
 - [ ] Evaluate a transport that is separate from Erlang distribution for
       large messages.
 
