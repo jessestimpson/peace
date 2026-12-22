@@ -1,6 +1,9 @@
 %% This suite validates traces of simulated runs against
-%% `formal/FlexiblePaxos.tla'. `make trace' runs the suite. The suite needs
-%% Java to run TLC. `make dst' does not need Java.
+%% `formal/FlexiblePaxos.tla'. `make trace' runs the suite with
+%% `dst/run.sh -t': each test runs in an Erlang node of its own, and several
+%% nodes run at the same time. The time of the suite is at least the time of
+%% the longest test, so a workload with many seeds is a test of its own. The
+%% suite needs Java to run TLC. `make dst' does not need Java.
 %% See `peace_dst_trace' for the actions that are derived from a run and for
 %% the meaning of a pass.
 -module(peace_dst_trace_tests).
@@ -85,7 +88,12 @@ flexible_quorums_are_behaviours_of_the_model_test_() ->
 %% must therefore be behaviours of the model without a change to the model.
 gates_are_behaviours_of_the_model_test_() ->
     {timeout, ?TIMEOUT, fun() ->
-        exercised(sweep("gates", lists:seq(1, 60), #{gates => true})),
+        exercised(sweep("gates", lists:seq(1, 60), #{gates => true}))
+    end}.
+
+%% The same with the churn workload.
+gates_with_churn_are_behaviours_of_the_model_test_() ->
+    {timeout, ?TIMEOUT, fun() ->
         exercised(sweep("gates-churn", lists:seq(1, 40), #{gates => true, churn => true}))
     end}.
 
@@ -95,7 +103,12 @@ gates_are_behaviours_of_the_model_test_() ->
 %% values.
 passive_servers_are_behaviours_of_the_model_test_() ->
     {timeout, ?TIMEOUT, fun() ->
-        exercised(sweep("passive", lists:seq(1, 60), #{passive => true})),
+        exercised(sweep("passive", lists:seq(1, 60), #{passive => true}))
+    end}.
+
+%% The same in runs in which the harness also closes and opens the gates.
+passive_servers_with_gates_are_behaviours_of_the_model_test_() ->
+    {timeout, ?TIMEOUT, fun() ->
         exercised(sweep("passive-gates", lists:seq(1, 40), #{passive => true, gates => true}))
     end}.
 

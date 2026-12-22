@@ -488,11 +488,23 @@ block the milestones above and can be done at any time.
             whole run. The reduction count of a server detects only 43% to
             78% of the unchanged servers. A copy of the state in an ETS
             table costs as much as the read.
+      - [x] Start the search for a planted bug near a seed that reaches
+            the bug. Done on 2026-12-22 for `stale_leader_is_caught_test_`
+            (426 seconds before, 19 seconds after) and
+            `no_challenge_is_caught_test_` (162 seconds before, 4 seconds
+            after). The 41 tests take 423 seconds with 8 nodes. The seeds
+            must be found again when the schedules change.
       - [ ] Split the longest tests. The time of `make dst` is the time
-            of the longest test: `stale_leader_is_caught_test_`, 347
-            seconds while 7 other nodes run.
-      - [ ] Run the tests of `make trace` and `make porcupine` in several
-            Erlang nodes at the same time.
+            of the longest test: `upgrade_test_`, 423 seconds while 7
+            other nodes run. `formation_with_a_machine_state_test_` takes
+            420 seconds. The next longest test takes 226 seconds.
+      - [x] Run the tests of `make trace` in several Erlang nodes at the
+            same time. Done on 2026-12-22 with `dst/run.sh -t`. The suite
+            took 578 seconds in one node and takes 97 to 112 seconds with
+            8 nodes. The two longest tests are split. TLC runs with the
+            serial collector and the first compiler tier of the JVM.
+      - [ ] Run the tests of `make porcupine` in several Erlang nodes at
+            the same time. One history needs 17 GB of memory.
       - [ ] Add a target with a lower seed count for use during
             development. Keep the current seed counts for CI and before a
             release.

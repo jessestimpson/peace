@@ -385,11 +385,12 @@ grid() ->
     [[peace_dst:id(1), peace_dst:id(2)], [peace_dst:id(3), peace_dst:id(4)], [peace_dst:id(5)]].
 
 %% This test shows that the suite detects a leader that accepts a replace
-%% request without a challenge.
+%% request without a challenge. The search starts near seed 233, which
+%% produces the violation.
 no_challenge_is_caught_test_() ->
     {timeout, ?TIMEOUT, fun() ->
         ok = peace_dst:reset_stats(),
-        {_Seed, Result} = first_violation(lists:seq(1, 300), fun(Seed) ->
+        {_Seed, Result} = first_violation(lists:seq(230, 529), fun(Seed) ->
             opts(Seed, #{mode => no_challenge, servers => 5})
         end),
         ?assertMatch({violation, #{property := replacement_is_live}}, maps:get(outcome, Result))
@@ -613,15 +614,15 @@ unsynced_wal_is_caught_test_() ->
 %% leader then causes a follower to decide the value that was not decided.
 %% With the guard, the same seed produces no violation.
 %%
-%% The hazard needs a rare schedule. The test searches 1500 seeds. No seed
-%% of the first 300 reaches the hazard since servers send and store
-%% snapshots in chunks, which adds steps to every run.
+%% The hazard needs a rare schedule, so the search starts near seed 324, which
+%% reaches the hazard. The test searches 1500 seeds, because the seeds that
+%% reach the hazard change when the number of steps of a server changes.
 stale_leader_is_caught_test_() ->
     {timeout, ?TIMEOUT, fun() ->
         ok = peace_dst:reset_stats(),
         Config = #{servers => 5, churn => true},
         Planted = Config#{mode => no_conflict_step_down},
-        {Seed, Result} = first_violation(lists:seq(1, 1500), fun(Seed) -> opts(Seed, Planted) end),
+        {Seed, Result} = first_violation(lists:seq(320, 1819), fun(Seed) -> opts(Seed, Planted) end),
         ?assertMatch({violation, #{property := agreement}}, maps:get(outcome, Result)),
         Shrunk = eta_shrink:shrink(peace_dst, maps:get(trace, Result), opts(Seed, Planted)),
         ?assertMatch(#{verified := true}, Shrunk, eta_run:summary(Shrunk)),

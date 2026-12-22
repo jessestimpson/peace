@@ -22,7 +22,12 @@ trap 'rm -rf "$META"' EXIT
 set +e
 # The spec has one behaviour, so TLC uses one worker. -deadlock disables
 # deadlock checking, because the behaviour ends after the last action.
-java -XX:+UseParallelGC -DTLA-Library="$DIR" -cp "$JAR" tlc2.TLC \
+#
+# A check takes less than one second, and most of that time is the start of
+# the JVM. The serial collector and the first compiler tier use less
+# processor time than the defaults: 0.5 s instead of 1.9 s for a trace of
+# 399 actions. Several checks run at the same time.
+java -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -DTLA-Library="$DIR" -cp "$JAR" tlc2.TLC \
   -workers 1 -deadlock -noGenerateSpecTE -metadir "$META" \
   -config TraceFlexiblePaxos.cfg TraceFlexiblePaxos.tla >"$DIR/tlc.log" 2>&1
 STATUS=$?

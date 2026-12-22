@@ -34,9 +34,10 @@ dst-serial:
 
 # Trace validation. This target performs simulated runs. TLC checks that each
 # run is a behaviour of formal/FlexiblePaxos.tla. See dst/peace_dst_trace.erl.
-# This target needs eta and Java.
+# Several tests run at the same time. See dst/run.sh. This target needs eta
+# and Java.
 trace:
-	ERL_FLAGS="+S 1" rebar3 as dst eunit --module=peace_dst_trace_tests
+	dst/run.sh -t
 
 # Linearizability checking with Porcupine. This target performs simulated
 # runs and checks the client history of each run with Porcupine. See
