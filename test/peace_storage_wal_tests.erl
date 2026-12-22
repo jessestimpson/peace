@@ -230,6 +230,37 @@ chunked_checkpoint_test() ->
         ?assertEqual(#{promised => {2, ?ID}, snapshot => large(), entries => #{3 => entry(1, c)}}, Recovered)
     end).
 
+%% A snapshot that is given encoded, in chunks of another size than the
+%% chunks of a checkpoint, is stored without being encoded again. `open/2'
+%% returns the snapshot term.
+encoded_snapshot_checkpoint_test() ->
+    ?assertEqual(encoded, peace_storage:snapshot_form(peace_storage_wal)),
+    with_dir(fun(Dir) ->
+        {W0, _} = open_chunked(Dir),
+        {ok, W1} = write_all([b1(), b2(), b3()], W0),
+        {Index, Snapshot} = large(),
+        Encoded = {encoded, Chunks, _Size, _Crc} = peace_chunks:encoded(Snapshot, 37),
+        ?assert(length(Chunks) > 3),
+        {ok, _} = peace_storage_wal:write(#{snapshot => {Index, Encoded}}, W1),
+        [Ckpt] = filelib:wildcard(filename:join([Dir, "*", "*.ckpt"])),
+        {ok, Bin} = file:read_file(Ckpt),
+        ?assert(length(binary:matches(Bin, <<16#70656163:32>>)) > 3),
+        {_, Recovered} = open_chunked(Dir),
+        ?assertEqual(#{promised => {2, ?ID}, snapshot => large(), entries => #{3 => entry(1, c)}}, Recovered)
+    end).
+
+%% A record whose length field is larger than the rest of the checkpoint is
+%% damaged. `open/2' does not try to read that many bytes.
+oversized_record_length_test() ->
+    with_dir(fun(Dir) ->
+        {W0, _} = open(Dir),
+        {ok, _} = write_all([b1(), b2(), b3(), snap()], W0),
+        [Ckpt] = filelib:wildcard(filename:join([Dir, "*", "*.ckpt"])),
+        {ok, <<Header:12/binary, Marker:32, _Length:64, Rest/binary>>} = file:read_file(Ckpt),
+        ok = file:write_file(Ckpt, <<Header/binary, Marker:32, (1 bsl 62):64, Rest/binary>>),
+        ?assertMatch({error, {damaged_checkpoint, _}}, peace_storage_wal:open(?ID, #{dir => Dir}))
+    end).
+
 %% The writes that are made between the steps of a checkpoint are part of
 %% the checkpoint.
 writes_during_checkpoint_test() ->

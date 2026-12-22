@@ -558,6 +558,14 @@ wal_backend_test_() ->
         Stats = #{snapshots := Snapshots} = peace_dst:stats(),
         exercised(Stats),
         ?assert(Snapshots > 0, Stats),
+        %% The storage process encoded snapshots, and a server sent every
+        %% chunk of such an encoding to another server. A transfer from an
+        %% encoder process has another key. Servers stored received
+        %% snapshots from the chunks that they received. See "The form of a
+        %% snapshot" in `peace_storage'.
+        ?assert(maps:get(encodings_adopted, Stats, 0) > 0, Stats),
+        ?assert(maps:get({last_chunks_sent, storage}, Stats, 0) > 0, Stats),
+        ?assert(maps:get(snapshots_stored_as_received, Stats, 0) > 0, Stats),
         %% A kill lost a `learned' entry that was written without a sync,
         %% and the server recovered the entry that the index held before.
         ?assert(maps:get(unsynced_lost, Stats, 0) > 0, Stats),
@@ -566,6 +574,23 @@ wal_backend_test_() ->
         Disk = [maps:get(disk, Result) || Result <- Results],
         ?assert(lists:sum([maps:get(syncs, D) || D <- Disk]) > 0),
         ?assert(lists:sum([maps:get(crashes, D) || D <- Disk]) > 0)
+    end}.
+
+%% Each snapshot takes 20 steps of 2 ms to store, so servers commit and take
+%% further snapshots while a snapshot is stored. A snapshot waits for the
+%% snapshot in storage, and a later snapshot replaces a snapshot that waits.
+%% `storage_matches_memory' and the other invariants hold. See
+%% `send_write/2' in `peace_server'.
+slow_snapshot_storage_test_() ->
+    {timeout, ?TIMEOUT, fun() ->
+        ok = peace_dst:reset_stats(),
+        sweep(lists:seq(1, 60), fun(Seed) -> opts(Seed, #{snapshot_steps => 20}) end),
+        sweep(lists:seq(1, 40), fun(Seed) -> opts(Seed, #{snapshot_steps => 20, servers => 5, churn => true}) end),
+        Stats = peace_dst:stats(),
+        exercised(Stats),
+        ?assert(maps:get(snapshots_waited, Stats, 0) > 0, Stats),
+        ?assert(maps:get(snapshots_replaced, Stats, 0) > 0, Stats),
+        ?assert(maps:get(snapshots_stored_as_received, Stats, 0) > 0, Stats)
     end}.
 
 %% This test shows that the check in `wal_backend_test_' can fail. The test

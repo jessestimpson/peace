@@ -15,7 +15,7 @@
 
 -behaviour(peace_storage).
 
--export([open/2, write/2, close/1]).
+-export([open/2, write/2, close/1, snapshot_form/0]).
 
 open(_ServerId, _Args) ->
     {ok, nostate, #{}}.
@@ -25,3 +25,8 @@ write(_Batch, State) ->
 
 close(_State) ->
     ok.
+
+%% The batch is discarded, so a snapshot is neither encoded nor decoded.
+%% See "The form of a snapshot" in `peace_storage'.
+snapshot_form() ->
+    any.

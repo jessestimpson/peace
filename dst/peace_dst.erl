@@ -1535,7 +1535,7 @@ server_config(I, Id, Founders, Mode, Tab, Config) ->
 server_config1(I, Id, _Founders, Mode, Tab, Config) ->
     Storage =
         case {maps:get(disk, Config, model), Mode} of
-            {model, _} -> #{tab => Tab};
+            {model, _} -> maps:merge(#{tab => Tab}, maps:with([snapshot_steps], Config));
             {dets, lossy_disk} ->
                 #{tab => Tab, node => node_name(I), disk => {peace_dst_lossy_disk, #{dir => disk_dir()}}};
             {dets, _} ->

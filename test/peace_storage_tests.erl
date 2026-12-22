@@ -25,6 +25,37 @@ wal_test_() ->
         lists:foreach(fun(Seed) -> conforms(peace_storage_wal, Seed) end, lists:seq(1, 20))
     end}.
 
+%% An encoded snapshot is decoded for a backend with the snapshot form
+%% `term', and is given unchanged to a backend with the form `encoded' or
+%% `any'. A snapshot term is given unchanged to every backend.
+snapshot_form_test() ->
+    Snapshot = {lists:seq(1, 100), #{}, cfg},
+    Encoded = peace_chunks:encoded(Snapshot, 50),
+    Batch = #{snapshot => {3, Encoded}, entries => [{4, x}]},
+    ?assertEqual(term, peace_storage:snapshot_form(peace_storage_dets)),
+    ?assertEqual(encoded, peace_storage:snapshot_form(peace_storage_wal)),
+    ?assertEqual(any, peace_storage:snapshot_form(peace_storage_mem)),
+    ?assertEqual(Batch#{snapshot := {3, Snapshot}}, peace_storage:for_backend(peace_storage_dets, Batch)),
+    ?assertEqual(Batch, peace_storage:for_backend(peace_storage_wal, Batch)),
+    ?assertEqual(Batch, peace_storage:for_backend(peace_storage_mem, Batch)),
+    Term = Batch#{snapshot := {3, Snapshot}},
+    ?assertEqual(Term, peace_storage:for_backend(peace_storage_wal, Term)),
+    ?assertEqual(Snapshot, peace_storage:snapshot_term(Encoded)),
+    ?assertEqual(Snapshot, peace_storage:snapshot_term(Snapshot)).
+
+%% The dets backend stores an encoded snapshot that `peace_storage' decoded.
+dets_encoded_snapshot_test() ->
+    with_dir(fun(Dir) ->
+        Id = {peace_storage_tests_dets, node()},
+        Snapshot = {lists:seq(1, 100), #{}, cfg},
+        {ok, S0, _} = peace_storage:open(peace_storage_dets, Id, #{dir => Dir}),
+        {ok, S1} = peace_storage:write(peace_storage_dets, #{snapshot => {3, peace_chunks:encoded(Snapshot, 50)}}, S0),
+        ok = peace_storage:close(peace_storage_dets, S1),
+        {ok, S2, Stored} = peace_storage:open(peace_storage_dets, Id, #{dir => Dir}),
+        ok = peace_storage:close(peace_storage_dets, S2),
+        ?assertEqual({3, Snapshot}, maps:get(snapshot, Stored))
+    end).
+
 wal_empty_test() ->
     with_dir(fun(Dir) ->
         ?assertEqual(#{entries => #{}}, peace_storage_check:open_and_close(peace_storage_wal, #{dir => Dir}))

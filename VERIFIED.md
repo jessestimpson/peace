@@ -164,7 +164,7 @@ Bounds of the protocol model:
 
 | Id | Property | Method | Bound |
 |---|---|---|---|
-| `L1` | The client history of appends and consistent reads is linearizable. | `PORC` | 520 simulated runs, 21,122 operations. Workloads: faults, churn, `{counting, 4, 2}`, read leases with clocks 6 per cent fast, membership change, gates, passive servers, formation with a machine state. |
+| `L1` | The client history of appends and consistent reads is linearizable. | `PORC` | 520 simulated runs, 20,491 operations. Workloads: faults, churn, `{counting, 4, 2}`, read leases with clocks 6 per cent fast, membership change, gates, passive servers, formation with a machine state. |
 | `L2` | A consistent query returns a prefix of the decided log that contains every value acknowledged before the query was issued (`linearizable_read`). | `SIM` | Every run. |
 | `L3` | The history of each key of a key-value store on real nodes is linearizable under partitions, kills, pauses, membership changes and changes of the quorum system. | `JEPSEN` | 15 runs of 30 to 300 seconds on 2026-11-12 to 2026-11-14, with majority, `{counting, 4, 2}`, `{counting, 2, 4}`, grid and weighted quorums. |
 | `L4` | The same as `L3`, over 24 hours. | `JEPSEN` | 135 runs of 600 seconds on commit `4d31a87`. 9,070 keys, 444,796 acknowledged operations. Porcupine found every key linearizable. Knossos checked 81 runs completely and ran out of memory on 161 keys in the other 54 runs. |
@@ -247,13 +247,17 @@ model is one incarnation of a server.
 | `N3` | The transfer of a snapshot handles a lost request, a repeated chunk, a damaged chunk and a transfer that replaces another transfer. | `UNIT` | |
 | `N4` | `K2` to `K5`, `S1` and `S2` hold when a server refuses client requests because of `max_mailbox` or `max_pending`. | `SIM` | `max_mailbox` of 1 and 2, `max_pending` of 2. |
 | `N5` | A server with a mailbox limit keeps the oldest requests in order and refuses the newest. | `UNIT` | |
+| `N6` | `K2` to `K5` and `D1` hold when a snapshot waits for the snapshot that the storage process stores, and a later snapshot replaces the snapshot that waits. | `SIM` | The slow snapshot storage workload: 100 runs, in which the simulated disk stores each snapshot in 20 steps of 2 ms. The test requires at least one wait and one replacement. |
+| `N7` | `K2` to `K5` and `D1` hold when the storage process encodes each snapshot once, a server sends that encoding in a transfer while the snapshot is stored, and a server stores a received snapshot from the chunks that it received. | `SIM` | Every run. `wal_backend_test_` requires that a server sent the last chunk of at least one encoding of the storage process, and that at least one snapshot was stored from received chunks. |
+| `N8` | A sender offers an adopted encoding to a receiver, keeps it while a receiver reads it, and discards it when the snapshot is stored and no receiver reads it. The sender refuses an encoding below its snapshot index, and divides an encoding in chunks of another size into its own chunk size. A receiver returns the bytes that it received with the snapshot. | `UNIT` | `peace_transfer_tests`. |
+| `N9` | The write-ahead log stores an encoded snapshot in chunks of another size without encoding it again, and `open/2` returns the snapshot term. `open/2` reads the checkpoint one record at a time and treats a record length larger than the rest of the checkpoint as damage. | `UNIT` | `encoded_snapshot_checkpoint_test`, `oversized_record_length_test`. |
 
 ## Simulation workloads
 
 The entries with the method `SIM` and the bound "every run" refer to these
 workloads of [dst/peace_dst.erl](dst/peace_dst.erl): happy path, lost reply, faults, churn,
 membership, dets, write-ahead log, storage loss, gates, passive servers,
-formation with a machine state, and upgrade. [README.md](README.md),
+formation with a machine state, slow snapshot storage, and upgrade. [README.md](README.md),
 "Deterministic simulation", describes each one.
 
 ## Evidence that the checks can fail
@@ -272,8 +276,8 @@ changes that must make it fail.
 | `JEPSEN` | Nodes that answer reads from local state (`--stale-reads`) | 1 |
 
 `TRACE` rejects 30 of 30 runs with quorums that do not intersect, 22 of 30
-runs with a server that keeps its incarnation after it loses its disk, 13
-of 60 runs without the snapshot guard, and 3 of 60 runs with a deposed
+runs with a server that keeps its incarnation after it loses its disk, 7
+of 60 runs without the snapshot guard, and 6 of 60 runs with a deposed
 leader that does not step down.
 
 ## Not verified
@@ -346,7 +350,7 @@ leader that does not step down.
 | `UNIT` | `make test` | seconds | Yes, on each push | |
 | `SIM` | `make dst` | about 7 minutes | Yes, on each push | |
 | `TRACE` | `make trace` | about 7 minutes | Yes, on each push | |
-| `PORC` | `make porcupine` | about 11 minutes | No. One history needs 17 GB of memory. | 2026-12-18: 10 tests passed in 6 min 41 s. |
+| `PORC` | `make porcupine` | about 11 minutes | No. One history needs 17 GB of memory. | 2026-12-22: 10 tests passed in 7 min 52 s. |
 | `TLC`, quick set | `make tlc` | a few minutes | Yes, on each change in `formal/` | 2026-11-14, [formal/checked.tsv](formal/checked.tsv) |
 | `TLC`, long set | `make tlc-long` | about 2.5 hours | On a manual start | 2026-11-14, [formal/checked.tsv](formal/checked.tsv) |
 | `TLC`, `ReconfigThreeIndexes` | `make tlc-soak` | about 8 hours | No | 2026-11-15, [formal/checked.tsv](formal/checked.tsv) |
