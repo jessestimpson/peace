@@ -6,6 +6,7 @@
 -define(B, {b, n}).
 -define(C, {c, n}).
 -define(RETRY, 50).
+-define(TRANSFER_MACHINE, {module, peace_test_machine, []}).
 
 snapshot() ->
     {lists:seq(1, 200), #{}, config}.
@@ -13,12 +14,21 @@ snapshot() ->
 new(Bytes) ->
     peace_transfer:new(Bytes, ?RETRY).
 
+%% The chunks of the encoded snapshot, with the size and the CRC.
+encode(Bytes) ->
+    encode(peace_snapshot:next(peace_snapshot:encoder(?TRANSFER_MACHINE, snapshot(), Bytes)), []).
+
+encode({chunk, Chunk, Encoder}, Chunks) ->
+    encode(peace_snapshot:next(Encoder), [Chunk | Chunks]);
+encode({done, Size, Crc}, Chunks) ->
+    {lists:reverse(Chunks), Size, Crc}.
+
 %% Starts a sender that holds the encoded snapshot as of `Index' and has
 %% offered the snapshot to `Peer'.
 sender(Peer, Index, Bytes) ->
     {T0, encode} = peace_transfer:offer(Peer, Index, 0, new(Bytes)),
-    {Chunks, Size} = peace_chunks:encode(snapshot(), Bytes),
-    {T, [{send, Peer, Offer}]} = peace_transfer:encoded(Index, Chunks, Size, peace_chunks:crc(Chunks), T0),
+    {Chunks, Size, Crc} = encode(Bytes),
+    {T, [{send, Peer, Offer}]} = peace_transfer:encoded(Index, Chunks, Size, Crc, T0),
     {T, Offer}.
 
 %% Delivers messages between the sender `?A' and the receiver `?B' until no
@@ -42,15 +52,14 @@ run(Sender0, Receiver, [{request, Id, Offset} | Msgs], Install) ->
 first(none, Install) -> Install;
 first(Install, none) -> Install.
 
-%% The `install' message of the result of `peace_transfer:chunk/4', and a
-%% check that the chunks that were received encode the snapshot.
+%% The snapshot that a server installs for the result of
+%% `peace_transfer:chunk/4'.
 install_of(none) ->
     none;
-install_of({Install = {install, _Index, Snapshot}, {encoded, Chunks, Size, Crc}}) ->
-    ?assertEqual(Snapshot, peace_chunks:decode(Chunks)),
-    ?assertEqual(Size, iolist_size(Chunks)),
-    ?assertEqual(Crc, peace_chunks:crc(Chunks)),
-    Install.
+install_of({received, {Index, Size, Crc}, Bytes}) ->
+    ?assertEqual({Size, Crc}, {byte_size(Bytes), erlang:crc32(Bytes)}),
+    {ok, Snapshot} = peace_snapshot:decode(?TRANSFER_MACHINE, [Bytes]),
+    {install, Index, Snapshot}.
 
 transfers_in_chunks_test() ->
     {Sender, Offer = {offer, Id}} = sender(?B, 7, 100),
@@ -74,8 +83,8 @@ sender_reuses_encoded_snapshot_test() ->
 offers_during_encoding_wait_test() ->
     {T0, encode} = peace_transfer:offer(?B, 7, 0, new(100)),
     {T1, none} = peace_transfer:offer(?C, 8, 0, T0),
-    {Chunks, Size} = peace_chunks:encode(snapshot(), 100),
-    {_, Sends} = peace_transfer:encoded(7, Chunks, Size, peace_chunks:crc(Chunks), T1),
+    {Chunks, Size, Crc} = encode(100),
+    {_, Sends} = peace_transfer:encoded(7, Chunks, Size, Crc, T1),
     ?assertMatch([{send, ?B, {offer, Id}}, {send, ?C, {offer, Id}}], Sends),
     ?assertMatch({_, encode}, peace_transfer:offer(?B, 7, 0, peace_transfer:encode_failed(T1))).
 
@@ -133,37 +142,20 @@ unknown_messages_are_ignored_test() ->
     %% An offset that is not the start of a chunk.
     ?assertEqual({Sender, []}, peace_transfer:request(?B, Id, 50, Sender)).
 
-%% Every chunk except the last chunk has the requested size, and the chunks
-%% decode to the term.
-chunks_test() ->
-    Term = {lists:seq(1, 100), binary:copy(<<"x">>, 1000), #{a => binary:copy(<<"y">>, 10)}},
-    lists:foreach(
-        fun(Bytes) ->
-            {Chunks, Size} = peace_chunks:encode(Term, Bytes),
-            Sizes = [iolist_size(C) || C <- Chunks],
-            ?assertEqual(Size, lists:sum(Sizes)),
-            ?assert(lists:all(fun(S) -> S =:= Bytes end, lists:droplast(Sizes))),
-            ?assert(lists:last(Sizes) =< Bytes andalso lists:last(Sizes) > 0),
-            ?assertEqual(erlang:crc32(term_to_binary(Term)), peace_chunks:crc(Chunks)),
-            ?assertEqual(Term, peace_chunks:decode(Chunks))
-        end,
-        [1, 7, 64, 1000, 1 bsl 20]
-    ),
-    ?assertError(badarg, peace_chunks:decode([<<"not an encoding">>])).
-
-%% An adopted encoding is offered to a receiver without an encoding in a
-%% separate process, and is discarded when it is stored and no receiver
-%% reads it.
+%% The bytes of a received snapshot are offered to another receiver without
+%% another encoding, and are discarded when the snapshot is stored and no
+%% receiver reads them.
 adopted_encoding_is_offered_test() ->
-    Encoded = {encoded, Chunks, Size, Crc} = peace_chunks:encoded(snapshot(), 100),
-    {T1, []} = peace_transfer:adopt(storage, 7, Encoded, 7, new(100)),
+    {Encoded, Size, Crc} = encode(37),
+    Chunks = peace_snapshot:divide(iolist_to_binary(Encoded), 100),
+    Id = {7, Size, Crc},
+    {T1, []} = peace_transfer:adopt(Id, Chunks, 7, new(100)),
     {T2, Offer} = peace_transfer:offer(?B, 9, 7, T1),
-    ?assertEqual({send, ?B, {offer, {7, Size, Crc}}}, Offer),
-    ?assertMatch({_, [{send, ?B, {chunk, _, 0, _}}]}, peace_transfer:request(?B, {7, Size, Crc}, 0, T2)),
+    ?assertEqual({send, ?B, {offer, Id}}, Offer),
     %% A reader keeps the encoding after the snapshot is stored.
     T3 = peace_transfer:release(T2),
     ?assertMatch({_, {send, ?B, _}}, peace_transfer:offer(?B, 9, 7, T3)),
-    {_, _, Install} = run(T3, new(100), [{offer, {7, Size, Crc}}]),
+    {_, _, Install} = run(T3, new(100), [{offer, Id}]),
     ?assertEqual({install, 7, snapshot()}, Install),
     %% Without a reader, the encoding is discarded.
     T4 = peace_transfer:release(T1),
@@ -174,28 +166,16 @@ adopted_encoding_is_offered_test() ->
 %% encoding, and the result of the encoding in progress is ignored.
 waiting_receiver_takes_adopted_encoding_test() ->
     {T1, encode} = peace_transfer:offer(?B, 9, 7, new(100)),
-    Encoded = {encoded, _, Size, Crc} = peace_chunks:encoded(snapshot(), 100),
-    {T2, Offers} = peace_transfer:adopt(storage, 8, Encoded, 7, T1),
+    {Chunks, Size, Crc} = encode(100),
+    {T2, Offers} = peace_transfer:adopt({8, Size, Crc}, Chunks, 7, T1),
     ?assertEqual([{send, ?B, {offer, {8, Size, Crc}}}], Offers),
-    {Chunks, Size} = peace_chunks:encode(snapshot(), 100),
     ?assertEqual({T2, []}, peace_transfer:encoded(9, Chunks, Size, Crc, T2)).
 
 %% The sender does not adopt an encoding below its snapshot index, or an
 %% encoding while a receiver reads another encoding.
 adopt_refused_test() ->
     T0 = new(100),
-    ?assertEqual({T0, []}, peace_transfer:adopt(storage, 6, peace_chunks:encoded(snapshot(), 100), 7, T0)),
+    {Chunks, Size, Crc} = encode(100),
+    ?assertEqual({T0, []}, peace_transfer:adopt({6, Size, Crc}, Chunks, 7, T0)),
     {Reading, _Offer} = sender(?B, 7, 100),
-    ?assertEqual({Reading, []}, peace_transfer:adopt(storage, 8, peace_chunks:encoded(snapshot(), 100), 7, Reading)).
-
-%% An encoding in chunks of another size, such as the single binary of a
-%% received snapshot, is divided into the chunk size of the sender.
-adopted_encoding_is_rechunked_test() ->
-    {encoded, Chunks, Size, Crc} = peace_chunks:encoded(snapshot(), 37),
-    Received = {encoded, [iolist_to_binary(Chunks)], Size, Crc},
-    {T1, []} = peace_transfer:adopt(received, 7, Received, 7, new(100)),
-    ?assertEqual(none, peace_transfer:source(new(100))),
-    ?assertEqual(received, peace_transfer:source(T1)),
-    {T2, _Offer} = peace_transfer:offer(?B, 9, 7, T1),
-    {_, _, Install} = run(T2, new(100), [{offer, {7, Size, Crc}}]),
-    ?assertEqual({install, 7, snapshot()}, Install).
+    ?assertEqual({Reading, []}, peace_transfer:adopt({8, Size, Crc}, Chunks, 7, Reading)).

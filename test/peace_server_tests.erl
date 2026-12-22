@@ -104,33 +104,30 @@ merge_proposed_and_decided_test() ->
         peace_server:merge_batches(Batches)
     ).
 
-%% The storage process performs a write between two steps of a snapshot.
-write_between_snapshot_steps_test() ->
+%% The storage process performs a write between two chunks of a snapshot, and
+%% reports each chunk and the end of the snapshot.
+write_between_snapshot_chunks_test() ->
     Id = {peace_server_tests_writer, node()},
     {ok, Writer, #{}} = peace_writer:start_link(Id, peace_step_storage, #{test => self()}),
-    Snapshot = #{snapshot => {2, {state, #{}, cfg}}},
     Batch = #{entries => [{3, {learned, x}}]},
-    ok = peace_writer:snapshot(Writer, Snapshot, 64),
-    receive
-        {began, Snapshot} -> ok
-    end,
-    receive
-        {step, Writer} -> ok
-    end,
+    ok = peace_writer:stream_begin(Writer, 2),
+    ok = peace_writer:stream_chunk(Writer, <<"one">>),
+    receive {began, 2} -> ok end,
+    receive {chunk, Writer, <<"one">>} -> ok end,
     ok = peace_writer:write(Writer, 1, Batch),
+    ?assertEqual(none, receive {stream_chunk_written, Writer} -> written after 0 -> none end),
     Writer ! go,
-    %% The write returns before the second step ends.
-    receive
-        {written, Writer, 1} -> ok
-    end,
-    receive
-        {wrote, Batch} -> ok
-    end,
+    receive {stream_chunk_written, Writer} -> ok end,
+    ok = peace_writer:stream_chunk(Writer, <<"two">>),
+    %% The write returns before the second chunk is stored.
+    receive {written, Writer, 1} -> ok end,
+    receive {wrote, Batch} -> ok end,
+    receive {chunk, Writer, <<"two">>} -> Writer ! go end,
+    receive {stream_chunk_written, Writer} -> ok end,
     ?assertEqual(none, receive {snapshot_written, Writer} -> stored after 0 -> none end),
-    [receive {step, Writer} -> Writer ! go end || _ <- [2, 3]],
-    receive
-        {snapshot_written, Writer} -> ok
-    end,
+    ok = peace_writer:stream_end(Writer, 6, 0),
+    receive {ended, 6, 0} -> ok end,
+    receive {snapshot_written, Writer} -> ok end,
     ok = peace_writer:stop(Writer).
 
 %% A server holds more client requests than `max_mailbox'. The server keeps

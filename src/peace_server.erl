@@ -82,6 +82,10 @@
 -define(LOG_EVENT(Event, Core), ok).
 -endif.
 
+%% The binary virtual heap of a process while the process encodes a snapshot,
+%% in words (8 MB). See `allow_binaries/1'.
+-define(ENCODER_BIN_VHEAP_WORDS, 1048576).
+
 %% The maximum number of events in one group. See `handle_event/2'.
 -define(MAX_GROUP, 256).
 
@@ -121,10 +125,18 @@
     %% waits for it, in order. A snapshot has no sequence number. See
     %% `send_write/2'.
     snapshots = [] :: [peace_storage:batch()],
-    %% The snapshot that the last transfer delivered, with the chunks that
-    %% were received, while `peace_core' handles the `install' message. See
-    %% `install_received/3'.
-    received :: undefined | {peace:index(), peace_core:snapshot(), peace_chunks:encoded()},
+    %% The rest of the snapshot that is stored as a stream: an encoder, or
+    %% the chunks of a received snapshot. See `start_snapshot/2'.
+    stream ::
+        undefined
+        | {encoder, peace_snapshot:encoder(), EarlierVheap :: non_neg_integer()}
+        | {chunks, [binary()], peace_transfer:id()},
+    %% The machine, and the form in which the backend receives a snapshot.
+    machine :: peace_machine:machine(),
+    snapshot_form :: peace_storage:snapshot_form(),
+    %% The transfer id and the bytes of each snapshot in `snapshots' that
+    %% this server received, by index. See `install_received/3'.
+    received = #{} :: #{peace:index() => {peace_transfer:id(), binary()}},
     %% The `accept' messages that wait for a write. Each element holds the
     %% sequence number of the write and the effects, in order.
     held_accepts = [] :: [{pos_integer(), [peace_core:effect()]}],
@@ -412,7 +424,17 @@ log_start_without_stored_state(Id, Rejoin) ->
         [Id, Rejoin]
     ).
 
-init_state(Config = #{id := Id}, Writer, Stored) ->
+init_state(Config = #{machine := Machine}, Writer, Opened) ->
+    Read = fun(Position) -> peace_writer:read_snapshot(Writer, Position) end,
+    case peace_storage:load_snapshot(Read, Machine, Opened) of
+        {ok, Stored} ->
+            init_core(Config, Writer, Stored);
+        {error, Reason} ->
+            {stop, {storage_failed, Reason}}
+    end.
+
+init_core(Config = #{id := Id, machine := Machine}, Writer, Stored) ->
+    {StorageMod, _StorageArgs} = maps:get(storage, Config, default_storage()),
     ClockRate = clock_rate(Config),
     {Core, Effects} = peace_core:init(Config, Stored, now_ms(ClockRate)),
     ElectionMs = maps:get(election_timeout_ms, Config, ?DEFAULT_ELECTION_TIMEOUT_MS),
@@ -422,6 +444,8 @@ init_state(Config = #{id := Id}, Writer, Stored) ->
         tracer = tracer(Config),
         clock_rate = ClockRate,
         writer = Writer,
+        machine = Machine,
+        snapshot_form = peace_storage:snapshot_form(StorageMod),
         transfer = peace_transfer:new(ChunkBytes, ElectionMs),
         election_ms = ElectionMs,
         heartbeat_ms = maps:get(heartbeat_ms, Config, max(1, ElectionMs div 5)),
@@ -525,9 +549,8 @@ handle_info(#written{writer = Pid, seq = Seq}, State = #state{writer = Writer}) 
 handle_info(#snapshot_written{writer = Pid}, State = #state{writer = Writer, snapshots = [_ | _]})
         when Pid =:= Writer ->
     {noreply, drop_stored_snapshot(State)};
-handle_info(#snapshot_encoded{writer = Pid, index = Index, encoded = Encoded}, State = #state{writer = Writer})
-        when Pid =:= Writer ->
-    {noreply, adopt_encoding(storage, Index, Encoded, State)};
+handle_info(#stream_chunk_written{writer = Pid}, State = #state{writer = Writer}) when Pid =:= Writer ->
+    {noreply, store_next_chunk(State)};
 handle_info(#peace_encoded{index = Index, chunks = Chunks, size = Size, crc = Crc}, State) ->
     {Transfer, Sends} = peace_transfer:encoded(Index, Chunks, Size, Crc, State#state.transfer),
     {noreply, send_transfer_msgs(Sends, State#state{transfer = Transfer})};
@@ -652,26 +675,27 @@ handle_transfer_msg(Peer, Chunk = #chunk{}, State) ->
 handle_transfer_msg(Peer, #request{id = Id, offset = Offset}, State) ->
     {Transfer, Sends} = peace_transfer:request(Peer, Id, Offset, State#state.transfer),
     _ = ?COUNT(chunks_requested),
-    _ = is_last_chunk(Sends) andalso
-        ?COUNT({last_chunks_sent, peace_transfer:source(State#state.transfer)}),
     send_transfer_msgs(Sends, State#state{transfer = Transfer}).
 
-is_last_chunk([{send, _Peer, #chunk{id = {_Index, Size, _Crc}, offset = Offset, bytes = Bytes}}]) ->
-    Offset + byte_size(Bytes) =:= Size;
-is_last_chunk([]) ->
-    false.
-
-%% Gives a snapshot to `peace_core' after the last chunk of the snapshot
-%% arrived. `peace_core' answers with a `persist' effect that holds the same
-%% snapshot term, and the write is sent while `handle_event/2' runs.
-%% `send_write/2' then stores the chunks that were received instead of the
-%% term. See "The form of a snapshot" in `peace_storage'.
+%% Decodes a snapshot after its last chunk arrived, and gives the snapshot to
+%% `peace_core'. `peace_core' answers with a `persist' effect that holds the
+%% same snapshot, and the write is sent while `handle_event/2' runs.
+%% `start_snapshot/2' then stores the bytes that were received, and does not
+%% encode the snapshot. The bytes are discarded if `peace_core' does not
+%% install the snapshot.
 install_received(none, _Peer, State) ->
     State;
-install_received({Install = #install{index = Index, snapshot = Snapshot}, Encoded}, Peer, State) ->
-    _ = ?COUNT(snapshots_received),
-    Handled = handle_event({msg, Peer, Install}, State#state{received = {Index, Snapshot, Encoded}}),
-    Handled#state{received = undefined}.
+install_received({received, Id = {Index, _Size, _Crc}, Bytes}, Peer, State) ->
+    #state{machine = Machine, received = Received} = State,
+    case peace_snapshot:decode(Machine, [Bytes]) of
+        {ok, Snapshot} ->
+            _ = ?COUNT(snapshots_received),
+            Install = #install{index = Index, snapshot = Snapshot},
+            Handled = handle_event({msg, Peer, Install}, State#state{received = Received#{Index => {Id, Bytes}}}),
+            forget_received(Handled, Handled#state.snapshots);
+        damaged ->
+            State
+    end.
 
 %% A monitored process stopped. If the process encoded a snapshot and the
 %% encoding succeeded, the result arrived before the `DOWN' message.
@@ -1167,7 +1191,7 @@ perform_after_write(Write, Effects, State) ->
 %% holds the earlier snapshot and every entry until a later snapshot is
 %% stored, and the later snapshot has a higher index.
 send_write(Write = #{snapshot := Snapshot}, State) ->
-    SnapshotOnly = #{snapshot => stored_form(Snapshot, State)},
+    SnapshotOnly = #{snapshot => Snapshot},
     send_write(maps:remove(snapshot, Write), queue_snapshot(SnapshotOnly, State));
 send_write(Write, State) when map_size(Write) =:= 0 ->
     State;
@@ -1199,7 +1223,9 @@ await_writes(State = #state{writer = Writer}) ->
                 #written{writer = Pid, seq = Seq} when Pid =:= Writer ->
                     await_writes(writes_returned(Seq, State));
                 #snapshot_written{writer = Pid} when Pid =:= Writer ->
-                    await_writes(drop_stored_snapshot(State))
+                    await_writes(drop_stored_snapshot(State));
+                #stream_chunk_written{writer = Pid} when Pid =:= Writer ->
+                    await_writes(store_next_chunk(State))
             end
     end.
 
@@ -1241,7 +1267,7 @@ perform_held_accepts([{_Seq, Accepts} | Rest], State) ->
 %% This function discards the encoding of that snapshot unless a transfer
 %% reads it, and sends the snapshot that waits.
 drop_stored_snapshot(State = #state{snapshots = [_Stored | Waiting], transfer = Transfer}) ->
-    Released = State#state{snapshots = [], transfer = peace_transfer:release(Transfer)},
+    Released = forget_received(State#state{snapshots = [], transfer = peace_transfer:release(Transfer)}, Waiting),
     case Waiting of
         [] ->
             Released;
@@ -1257,38 +1283,94 @@ queue_snapshot(SnapshotOnly, State = #state{snapshots = [Storing]}) ->
     State#state{snapshots = [Storing, SnapshotOnly]};
 queue_snapshot(SnapshotOnly, State = #state{snapshots = [Storing, _Replaced]}) ->
     _ = ?COUNT(snapshots_replaced),
-    State#state{snapshots = [Storing, SnapshotOnly]}.
+    forget_received(State#state{snapshots = [Storing, SnapshotOnly]}, [Storing, SnapshotOnly]).
 
-%% Sends a snapshot to the storage process. An encoded snapshot is also
-%% given to the transfers. See "An encoding of the storage process" in
-%% `peace_transfer'.
-start_snapshot(SnapshotOnly = #{snapshot := {Index, Snapshot}}, State) ->
-    #state{writer = Writer, transfer = Transfer} = State,
-    ok = peace_writer:snapshot(Writer, SnapshotOnly, peace_transfer:chunk_bytes(Transfer)),
+%% Keeps the received bytes of only the snapshots `Kept'.
+forget_received(State = #state{received = Received}, Kept) ->
+    Indexes = [Index || #{snapshot := {Index, _Snapshot}} <- Kept],
+    State#state{received = maps:with(Indexes, Received)}.
+
+%% Starts to store a snapshot.
+%%
+%% <ul>
+%% <li>For a backend with the form `stream', this process sends one chunk at
+%%   a time. It sends the next chunk when the storage process has stored the
+%%   last one, and handles other messages between two chunks.
+%%   <ul>
+%%   <li>A snapshot that this server took is encoded one chunk at a time. The
+%%     encoder refers to the state as of the snapshot. This process therefore
+%%     holds the parts of that state that were replaced since, until the last
+%%     chunk is encoded.</li>
+%%   <li>For a snapshot that this server received, the chunks are the bytes
+%%     that were received. The chunks are also given to the transfers. See
+%%     "A received encoding" in `peace_transfer'.</li>
+%%   </ul></li>
+%% <li>For a backend with the form `term', the term is copied to the storage
+%%   process.</li>
+%% </ul>
+start_snapshot(SnapshotOnly, State = #state{writer = Writer, snapshot_form = term}) ->
+    ok = peace_writer:snapshot(Writer, SnapshotOnly),
+    State#state{snapshots = [SnapshotOnly]};
+start_snapshot(SnapshotOnly = #{snapshot := {Index, Snapshot}}, State = #state{snapshot_form = stream}) ->
+    #state{writer = Writer, machine = Machine, transfer = Transfer, received = Received} = State,
+    ChunkBytes = peace_transfer:chunk_bytes(Transfer),
+    ok = peace_writer:stream_begin(Writer, Index),
     Started = State#state{snapshots = [SnapshotOnly]},
-    case Snapshot of
-        {encoded, _Chunks, _Size, _Crc} ->
-            adopt_encoding(received, Index, Snapshot, Started);
-        _Term ->
-            Started
+    case Received of
+        #{Index := {Id, Bytes}} ->
+            _ = ?COUNT(snapshots_stored_as_received),
+            Chunks = peace_snapshot:divide(Bytes, ChunkBytes),
+            store_next_chunk(adopt_encoding(Id, Chunks, Started#state{stream = {chunks, Chunks, Id}}));
+        #{} ->
+            _ = ?COUNT(snapshots_streamed),
+            Encoder = peace_snapshot:encoder(Machine, Snapshot, ChunkBytes),
+            Earlier = allow_binaries(ChunkBytes),
+            store_next_chunk(Started#state{stream = {encoder, Encoder, Earlier}})
     end.
 
-%% A snapshot that the last transfer delivered is stored as the chunks that
-%% were received. See `install_received/3'. The comparison of the two terms
-%% returns at once, because they are the same term.
-stored_form({Index, Snapshot}, #state{received = {Index, Received, Encoded}}) when
-    Snapshot =:= Received
-->
-    _ = ?COUNT(snapshots_stored_as_received),
-    {Index, Encoded};
-stored_form(Snapshot, _State) ->
-    Snapshot.
+%% Sets the number of bytes of binaries that this process can create before
+%% the runtime system collects its garbage, and returns the earlier setting.
+%%
+%% The encoding of a snapshot creates binaries of the size of the state in
+%% total. With the default setting, they cause major garbage collections,
+%% and each one copies the machine state. The number of these collections
+%% and the time of each one grow with the state. For a map of small tuples
+%% with an encoding of 200 MB, the encoding took 2,709 ms with 18 major
+%% collections, and 329 ms with none with this setting (measured on
+%% 2026-12-22, Erlang/OTP 28).
+allow_binaries(ChunkBytes) ->
+    %% The size is in words of 8 bytes, so the process can create at least 8
+    %% chunks.
+    process_flag(min_bin_vheap_size, max(?ENCODER_BIN_VHEAP_WORDS, ChunkBytes)).
 
-adopt_encoding(Source, Index, Encoded, State = #state{core = Core, transfer = Transfer}) ->
+store_next_chunk(State = #state{writer = Writer, stream = Stream}) ->
+    case next_chunk(Stream) of
+        {chunk, Chunk, Rest} ->
+            _ = ?COUNT(stream_chunks),
+            ok = peace_writer:stream_chunk(Writer, Chunk),
+            State#state{stream = Rest};
+        {done, Size, Crc} ->
+            ok = peace_writer:stream_end(Writer, Size, Crc),
+            State#state{stream = undefined}
+    end.
+
+next_chunk({chunks, [], {_Index, Size, Crc}}) ->
+    {done, Size, Crc};
+next_chunk({chunks, [Chunk | Rest], Id}) ->
+    {chunk, Chunk, {chunks, Rest, Id}};
+next_chunk({encoder, Encoder, Earlier}) ->
+    case peace_snapshot:next(Encoder) of
+        {chunk, Chunk, NextEncoder} ->
+            {chunk, Chunk, {encoder, NextEncoder, Earlier}};
+        Done ->
+            _ = process_flag(min_bin_vheap_size, Earlier),
+            Done
+    end.
+
+adopt_encoding(Id, Chunks, State = #state{core = Core, transfer = Transfer}) ->
     Floor = peace_core:snapshot_index(Core),
-    {Adopted, Sends} = peace_transfer:adopt(Source, Index, Encoded, Floor, Transfer),
+    {Adopted, Sends} = peace_transfer:adopt(Id, Chunks, Floor, Transfer),
     _ = Adopted =:= Transfer orelse ?COUNT(encodings_adopted),
-    _ = Sends =:= [] orelse ?COUNT(adopted_by_waiting_receiver),
     send_transfer_msgs(Sends, State#state{transfer = Adopted}).
 
 %% Reduces the effects of a group to fewer effects with the same result.
@@ -1481,14 +1563,21 @@ start_transfer(Offer = {send, _Member, _Msg}, _Index, _Snapshot, State) ->
 %% snapshot takes long, and this process must not wait for it. The start of
 %% the process copies the snapshot, except for the binaries of more than 64
 %% bytes that the snapshot contains.
-start_encoder(Index, Snapshot, State = #state{transfer = Transfer}) ->
+start_encoder(Index, Snapshot, State = #state{transfer = Transfer, machine = Machine}) ->
     Server = self(),
     ChunkBytes = peace_transfer:chunk_bytes(Transfer),
     {_Pid, Monitor} = erlang:spawn_monitor(fun() ->
-        {Chunks, Size} = peace_chunks:encode(Snapshot, ChunkBytes),
-        Server ! #peace_encoded{index = Index, chunks = Chunks, size = Size, crc = peace_chunks:crc(Chunks)}
+        _ = allow_binaries(ChunkBytes),
+        Encoder = peace_snapshot:encoder(Machine, Snapshot, ChunkBytes),
+        {Chunks, Size, Crc} = encode_all(peace_snapshot:next(Encoder), []),
+        Server ! #peace_encoded{index = Index, chunks = Chunks, size = Size, crc = Crc}
     end),
     State#state{encoder = Monitor}.
+
+encode_all({chunk, Chunk, Encoder}, Chunks) ->
+    encode_all(peace_snapshot:next(Encoder), [Chunk | Chunks]);
+encode_all({done, Size, Crc}, Chunks) ->
+    {lists:reverse(Chunks), Size, Crc}.
 
 %% Sends a message of the protocol to a member. While the gate is closed,
 %% this function does not send a message that `is_gated_msg/1' names. See

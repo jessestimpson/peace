@@ -1,12 +1,12 @@
 %% @doc Encodes and decodes a snapshot one part at a time.
 %%
 %% A snapshot holds the machine state, the session table and the applied
-%% configuration (see `peace_core:snapshot()'). `peace_chunks' encodes a
-%% snapshot as one term, so the whole encoding is in memory. This module
-%% divides the snapshot into parts and encodes each part as a term of its
-%% own. The caller holds one chunk at a time.
+%% configuration (see `peace_core:snapshot()'). This module divides
+%% the snapshot into parts and encodes each part as a term of its own. The
+%% caller holds one chunk of the encoding at a time.
 %%
-%% `peace_server' and the storage backends do not use this module yet.
+%% `peace_server' uses this encoding for the snapshots that it stores and
+%% for the snapshots that it sends to another server.
 %%
 %% == Encoding ==
 %%
@@ -31,18 +31,13 @@
 %% are, in order:
 %%
 %% <ul>
-%% <li>`{peace_snapshot, 1, Kind}', where 1 is the version of this format
-%%   and `Kind' states how the machine state is divided:
+%% <li>`{peace_snapshot, Kind}', where `Kind' states how the machine state is divided:
 %%   `map' for a map without callbacks, `term' for any other state without
 %%   callbacks, and `callbacks' for the callbacks of the machine,</li>
 %% <li>`{machine, Part}' for each part of the machine state,</li>
 %% <li>`{sessions, Pairs}' for each part of the session table, and</li>
 %% <li>`{config, Config}', which is the last frame.</li>
 %% </ul>
-%%
-%% The first byte of the encoding is 0, because the first frame is short.
-%% The first byte of the external term format is 131. A reader can therefore
-%% tell this format from an encoding of `peace_chunks'.
 %%
 %% == Limitations ==
 %%
@@ -59,10 +54,10 @@
 -module(peace_snapshot).
 
 -export([encoder/3, next/1]).
--export([decoder/1, add/2, finish/1]).
+-export([decoder/1, add/2, finish/1, decode/2]).
+-export([divide/2]).
 -export_type([encoder/0, decoder/0]).
 
--define(VERSION, 1).
 -define(LENGTH_BYTES, 8).
 
 -type kind() :: map | term | callbacks.
@@ -108,7 +103,7 @@
 -spec encoder(peace_machine:machine(), peace_core:snapshot(), pos_integer()) -> encoder().
 encoder(Machine = {module, Mod, _Args}, {MachineState, Sessions, Config}, ChunkBytes) ->
     Kind = kind(Machine, MachineState),
-    Header = frame({peace_snapshot, ?VERSION, Kind}),
+    Header = frame({peace_snapshot, Kind}),
     #encoder{
         mod = Mod,
         chunk_bytes = ChunkBytes,
@@ -239,11 +234,16 @@ add(Bytes, Decoder = #decoder{pending = Pending, pending_bytes = PendingBytes, n
     Added = Decoder#decoder{pending = [Bytes | Pending], pending_bytes = PendingBytes + byte_size(Bytes)},
     case Added#decoder.pending_bytes >= Needed of
         true ->
-            Joined = iolist_to_binary(lists:reverse(Added#decoder.pending)),
-            read_frames(Joined, Added);
+            read_frames(join(Added#decoder.pending), Added);
         false ->
             {ok, Added}
     end.
+
+%% One binary is not copied.
+join([Bytes]) ->
+    Bytes;
+join(Reversed) ->
+    iolist_to_binary(lists:reverse(Reversed)).
 
 read_frames(<<Length:(?LENGTH_BYTES * 8), Payload:Length/binary, Rest/binary>>, Decoder) ->
     case decode_payload(Payload) of
@@ -278,7 +278,7 @@ decode_payload(Payload) ->
 
 %% An exception of a callback of the machine is not caught, because it is a
 %% fault of the machine and not of the bytes.
-restore({peace_snapshot, ?VERSION, Kind}, Decoder = #decoder{kind = undefined, machine = Machine}) ->
+restore({peace_snapshot, Kind}, Decoder = #decoder{kind = undefined, machine = Machine}) ->
     restore_begin(Kind, Machine, Decoder);
 restore({machine, Part}, Decoder = #decoder{kind = Kind, config = undefined}) when Kind =/= undefined ->
     #decoder{machine = {module, Mod, _Args}, acc = Acc} = Decoder,
@@ -337,3 +337,29 @@ restore_end(term, _Mod, {whole, MachineState}) ->
     {ok, MachineState};
 restore_end(term, _Mod, none) ->
     damaged.
+
+%% @doc Decodes the chunks of an encoding, in order.
+-spec decode(peace_machine:machine(), [iodata()]) -> {ok, peace_core:snapshot()} | damaged.
+decode(Machine, Chunks) ->
+    decode_chunks(Chunks, decoder(Machine)).
+
+decode_chunks([], Decoder) ->
+    finish(Decoder);
+decode_chunks([Chunk | Rest], Decoder) ->
+    case add(iolist_to_binary(Chunk), Decoder) of
+        {ok, Added} ->
+            decode_chunks(Rest, Added);
+        damaged ->
+            damaged
+    end.
+
+%% @doc Divides an encoding that is one binary into chunks of `ChunkBytes'
+%% bytes. The chunks refer to the binary.
+-spec divide(binary(), pos_integer()) -> [binary()].
+divide(Encoding, ChunkBytes) ->
+    divide(Encoding, 0, ChunkBytes).
+
+divide(Encoding, Offset, ChunkBytes) when Offset + ChunkBytes >= byte_size(Encoding) ->
+    [binary:part(Encoding, Offset, byte_size(Encoding) - Offset)];
+divide(Encoding, Offset, ChunkBytes) ->
+    [binary:part(Encoding, Offset, ChunkBytes) | divide(Encoding, Offset + ChunkBytes, ChunkBytes)].

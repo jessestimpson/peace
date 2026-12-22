@@ -41,7 +41,7 @@ The environment variable `NODES` selects the nodes. The default is
 | `--quorum SPEC` | `majority` | The quorum system: `majority`, `counting:Q1:Q2`, `grid:R` for rows of `R` nodes, or `weighted:W+W+...` for the weights of the nodes. |
 | `--read-lease-ms MS` | off | The `read_lease_ms` option of the cluster. |
 | `--snapshot-interval COUNT` | 4096 | The `snapshot_interval` option of the servers. |
-| `--chunk-bytes BYTES` | 262,144 for a transfer, 1,048,576 in the write-ahead log | The size of a chunk of a snapshot. With a small interval and a small chunk size, servers send and store snapshots in several chunks during a run. |
+| `--chunk-bytes BYTES` | 262,144 for a chunk, 1,048,576 for a sync | The size of a chunk of a snapshot, and the number of bytes of a checkpoint that the write-ahead log writes before a sync. With a small interval and a small chunk size, servers send and store snapshots in several chunks during a run. |
 | `--sessions` | off | Each node submits every write and every compare-and-set through one session process (`peace:open_session/2`). The operations that a node handles at the same time are undecided at the same time in one session. |
 | `--clock-rate-spread PERCENT` | 0 | The width of the range of the clock rates of the nodes. With 8, each start of a node picks a rate between 0.96 and 1.04. |
 | `--wall-clock-skew` | off | Each start of a node picks a wall clock offset between -1 hour and +1 hour and a wall clock rate between 0.5 and 2. |

@@ -233,17 +233,22 @@ A snapshot is sent and stored in chunks:
   per receiver is on the network, so the other messages of the sender,
   which include its heartbeats, are not delayed by more than one chunk.
   See [peace_transfer](src/peace_transfer.erl).
-- **Storage.** The write-ahead log writes a snapshot as one record per
-  chunk of 1,048,576 bytes and syncs each chunk. The storage process
-  performs the other writes of the server between two chunks. See "Writes
-  during a checkpoint" in [peace_storage_wal](src/peace_storage_wal.erl).
-  The dets backend stores a snapshot in one write.
-- **One encoding.** The storage process of a write-ahead log encodes a
-  snapshot once. The server sends that encoding to a follower that needs
-  the snapshot while the snapshot is being stored. A server that received
-  a snapshot stores the chunks that it received, and does not encode the
-  snapshot again. See "The form of a snapshot" in
-  [peace_storage](src/peace_storage.erl).
+- **Storage.** The server encodes a snapshot one chunk at a time. It
+  encodes the next chunk after the storage process has written the last
+  one, and handles other messages between two chunks. The write-ahead log
+  writes one record per chunk, and syncs the file after each 1,048,576
+  bytes. The storage process performs the other writes of the server
+  between two chunks. See "Snapshots as a stream" in
+  [peace_storage](src/peace_storage.erl). The dets backend stores a
+  snapshot in one write.
+- **Restart.** The server reads its snapshot from the write-ahead log and
+  decodes it one chunk at a time.
+- **Received snapshots.** A server stores a snapshot that it received from
+  the bytes that it received, and does not encode the snapshot again.
+- **State in parts.** A machine state that is a map is encoded in parts of
+  about 64 KB. Any other state is one part, unless the machine exports the
+  callbacks of "State in parts" in
+  [peace_machine](src/peace_machine.erl).
 - **One waiting snapshot.** The storage process stores one snapshot at a
   time. A snapshot that is taken while another snapshot is stored waits,
   and a later snapshot replaces it. See `send_write/2` in
@@ -531,7 +536,7 @@ peace is verified at six levels.
 | Level | What it checks | Command | Time |
 |---|---|---|---|
 | Unit tests | The protocol core and the supporting modules | `make test` | seconds |
-| Deterministic simulation | The real server processes under faults | `make dst` | about 7 minutes |
+| Deterministic simulation | The real server processes under faults | `make dst` | about 11 minutes |
 | Trace validation | That simulated runs are behaviours of the TLA+ model | `make trace` | about 7 minutes |
 | Linearizability checking | The client histories of simulated runs, with Porcupine | `make porcupine` | about 11 minutes |
 | Jepsen test | A key-value store on five Docker nodes under partitions, kills, pauses and membership changes | `make jepsen` | minutes per run |
@@ -629,7 +634,7 @@ Workloads:
 | Gates | Every server has a gate. The harness closes the gate of a server and opens every gate, at any time. |
 | Passive servers | A server that restarts after the cluster was formed is passive until a client activates it. The server keeps its stored state, so it is a member that takes no part. |
 | Formation with a machine state | The cluster is formed with a machine state, on every founder or on the first founder only. In the second case, every other server receives the configuration and the machine state from the leader. |
-| Slow snapshot storage | The simulated disk stores each snapshot in 20 steps of 2 ms. Servers commit and take further snapshots while a snapshot is stored, so a snapshot waits for the snapshot in storage and a later snapshot replaces a snapshot that waits. 100 runs: 60 with three servers, and 40 with five servers and the churn workload. |
+| Slow snapshot storage | The simulated disk takes 2 ms to store each chunk of a snapshot. Servers commit and take further snapshots while a snapshot is stored, so a snapshot waits for the snapshot in storage and a later snapshot replaces a snapshot that waits. 100 runs: 60 with three servers, and 40 with five servers and the churn workload. |
 | Upgrade | The harness kills a server and starts it again with a later or an earlier range of message versions, one server at a time. The ranges of two servers differ by at most one step. A server stops handling version 1 470 times in the 500 runs. 200 of the runs have no other fault and end with the check that every server holds every decided value. |
 
 Every run forms its cluster inside the simulation: the first operation
@@ -639,12 +644,11 @@ server to campaign, so that the first election does not wait for an
 election timeout.
 
 In every workload, servers take a snapshot every five indexes and clients
-retry with sessions. A server sends a snapshot in chunks of 48 bytes and
-stores a snapshot in at least two steps, so faults and other writes occur
-between the chunks of a snapshot. The storage process encodes each
-snapshot once, and the server sends that encoding to a server that needs
-the snapshot while the snapshot is stored. A server stores a snapshot that
-it received from the chunks that it received. Read leases are also tested with two of three servers
+retry with sessions. A server sends a snapshot in chunks of 256 bytes and
+stores a snapshot in chunks of the same size, so faults and other writes
+occur between the chunks of a snapshot. The machine of the simulation
+states the parts of its state. A server stores a snapshot that it received
+from the bytes that it received. Read leases are also tested with two of three servers
 running clocks six per cent fast.
 
 Three further tests replace the client. Each client starts a session
@@ -731,10 +735,10 @@ Trace validation rejects some runs that pass the simulation's invariants:
 
 | Planted bug | Rejected by the model | Caught by invariants |
 |---|---|---|
-| Quorums that do not intersect | 30 of 30 runs | 9 |
-| Server that loses its disk and keeps its incarnation | 22 of 30 | 22 |
-| No snapshot guard | 7 of 60 | 6 |
-| Deposed leader does not step down | 6 of 60 | 0 |
+| Quorums that do not intersect | 30 of 30 runs | 5 |
+| Server that loses its disk and keeps its incarnation | 25 of 30 | 25 |
+| No snapshot guard | 15 of 60 | 13 |
+| Deposed leader does not step down | 4 of 60 | 0 |
 
 Limitations:
 
@@ -787,8 +791,8 @@ Three planted bugs confirm that Porcupine can reject a history:
 
 | Planted bug | Result |
 |---|---|
-| Clients retry without a session | rejected at seed 10 |
-| Acceptors ignore read leases | rejected at seed 18 |
+| Clients retry without a session | rejected at seed 1 |
+| Acceptors ignore read leases | rejected at seed 12 |
 | Quorums that do not intersect | rejected at seed 6 |
 
 Limitations:
@@ -895,7 +899,7 @@ The levels that GitHub Actions does not run are:
 ```
 make test       # unit tests
 make bench      # benchmarks on separate Erlang nodes, about 20 minutes
-make dst        # deterministic simulation, about 7 minutes on a machine with 10 processors
+make dst        # deterministic simulation, about 11 minutes on a machine with 10 processors
 make dst-serial # the same tests one after another in one Erlang node
 make trace      # trace validation, about 7 minutes
 make porcupine  # linearizability checking with Porcupine, about 11 minutes
@@ -934,6 +938,7 @@ Requirements:
 | [src/peace_core_lease.erl](src/peace_core_lease.erl) | The read lease of a server |
 | [src/peace_server.erl](src/peace_server.erl) | The `gen_server` that performs the effects: storage writes, timers and sends |
 | [src/peace_writer.erl](src/peace_writer.erl) | The storage process of a server. It calls the storage backend. |
+| [src/peace_snapshot.erl](src/peace_snapshot.erl) | The encoding of a snapshot, one part at a time |
 | [src/peace_transfer.erl](src/peace_transfer.erl) | The transfer of a snapshot between two servers, in chunks |
 | [src/peace_session.erl](src/peace_session.erl) | The client process that submits values under one session |
 | [src/peace_quorum.erl](src/peace_quorum.erl) | Quorum systems and their validation |
@@ -954,16 +959,19 @@ work required.
 - **A snapshot must fit in memory more than once.** The machine state is
   one Erlang term. A snapshot is sent and stored in chunks, which bounds
   the size of one message and of one write. It does not bound the memory:
-  - To send or store a snapshot, a server copies the term to another
-    process and encodes the whole term there. The copy and the encoding
-    refer to the binaries of more than 64 bytes in the term and copy
-    everything else.
+  - To send a snapshot, a server copies the term to another process, and
+    that process holds the whole encoding.
   - To receive a snapshot, a server appends each chunk to one binary and
     then decodes the binary. The encoding and the decoded snapshot are in
     memory together until the snapshot is stored.
-  - The write-ahead log reads its checkpoint one record at a time when it
-    opens, and appends each chunk of the snapshot to one binary. The
-    encoding and the decoded snapshot are in memory together.
+  - To store a snapshot, a server with the write-ahead log holds one chunk
+    and one part of the state. The other backends receive a copy of the
+    term.
+  - The state is on the heap of the server process. A major garbage
+    collection of that process copies the state, and the server handles no
+    message during that time. With a map of small tuples with an encoding
+    of 1000 MB, the longest put took 772 ms with snapshots and 522 ms
+    without them.
 - **Only §4.1 of the thesis is implemented.** The following are not:
   - Revision B (§4.2), quorums that vary by epoch. Membership change is
     related to it but does not implement it.

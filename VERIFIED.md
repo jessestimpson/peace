@@ -165,7 +165,7 @@ Bounds of the protocol model:
 
 | Id | Property | Method | Bound |
 |---|---|---|---|
-| `L1` | The client history of appends and consistent reads is linearizable. | `PORC` | 520 simulated runs, 20,491 operations. Workloads: faults, churn, `{counting, 4, 2}`, read leases with clocks 6 per cent fast, membership change, gates, passive servers, formation with a machine state. |
+| `L1` | The client history of appends and consistent reads is linearizable. | `PORC` | 520 simulated runs, 22,089 operations. Workloads: faults, churn, `{counting, 4, 2}`, read leases with clocks 6 per cent fast, membership change, gates, passive servers, formation with a machine state. |
 | `L2` | A consistent query returns a prefix of the decided log that contains every value acknowledged before the query was issued (`linearizable_read`). | `SIM` | Every run. |
 | `L3` | The history of each key of a key-value store on real nodes is linearizable under partitions, kills, pauses, membership changes and changes of the quorum system. | `JEPSEN` | 15 runs of 30 to 300 seconds on 2026-11-12 to 2026-11-14, with majority, `{counting, 4, 2}`, `{counting, 2, 4}`, grid and weighted quorums. |
 | `L4` | The same as `L3`, over 24 hours. | `JEPSEN` | 135 runs of 600 seconds on commit `4d31a87`. 9,070 keys, 444,796 acknowledged operations. Porcupine found every key linearizable. Knossos checked 81 runs completely and ran out of memory on 161 keys in the other 54 runs. |
@@ -243,16 +243,16 @@ model is one incarnation of a server.
 
 | Id | Property | Method | Bound |
 |---|---|---|---|
-| `N1` | `K2` to `K5` hold when servers take a snapshot every five indexes, send a snapshot in chunks of 48 bytes and store a snapshot in at least two steps. | `SIM` | Every run. |
+| `N1` | `K2` to `K5` hold when servers take a snapshot every five indexes, and send and store a snapshot in chunks of 256 bytes. | `SIM` | Every run. |
 | `N2` | A candidate that leads while behind a snapshot violates `C1`. | `TLC`, `SIM`, `TRACE` | Mutation `FPaxosNoSnapshotGuard` and the planted bug. |
 | `N3` | The transfer of a snapshot handles a lost request, a repeated chunk, a damaged chunk and a transfer that replaces another transfer. | `UNIT` | |
 | `N4` | `K2` to `K5`, `S1` and `S2` hold when a server refuses client requests because of `max_mailbox` or `max_pending`. | `SIM` | `max_mailbox` of 1 and 2, `max_pending` of 2. |
 | `N5` | A server with a mailbox limit keeps the oldest requests in order and refuses the newest. | `UNIT` | |
-| `N6` | `K2` to `K5` and `D1` hold when a snapshot waits for the snapshot that the storage process stores, and a later snapshot replaces the snapshot that waits. | `SIM` | The slow snapshot storage workload: 100 runs, in which the simulated disk stores each snapshot in 20 steps of 2 ms. The test requires at least one wait and one replacement. |
-| `N7` | `K2` to `K5` and `D1` hold when the storage process encodes each snapshot once, a server sends that encoding in a transfer while the snapshot is stored, and a server stores a received snapshot from the chunks that it received. | `SIM` | Every run. `wal_backend_test_` requires that a server sent the last chunk of at least one encoding of the storage process, and that at least one snapshot was stored from received chunks. |
-| `N8` | A sender offers an adopted encoding to a receiver, keeps it while a receiver reads it, and discards it when the snapshot is stored and no receiver reads it. The sender refuses an encoding below its snapshot index, and divides an encoding in chunks of another size into its own chunk size. A receiver returns the bytes that it received with the snapshot. | `UNIT` | `peace_transfer_tests`. |
-| `N9` | The write-ahead log stores an encoded snapshot in chunks of another size without encoding it again, and `open/2` returns the snapshot term. `open/2` reads the checkpoint one record at a time and treats a record length larger than the rest of the checkpoint as damage. | `UNIT` | `encoded_snapshot_checkpoint_test`, `oversized_record_length_test`. |
-| `N10` | `peace_snapshot` returns the snapshot that it encoded, for a map, for another term and for a machine with part callbacks. It refuses every truncated encoding of a small snapshot, and an encoding followed by further bytes. `peace_server` does not use the module yet. | `UNIT` | `peace_snapshot_tests`: 7 states with chunks of 5, 100, 4096 and 16777216 bytes. |
+| `N6` | `K2` to `K5` and `D1` hold when a snapshot waits for the snapshot that the storage process stores, and a later snapshot replaces the snapshot that waits. | `SIM` | The slow snapshot storage workload: 100 runs, in which the simulated disk takes 2 ms to store each chunk of a snapshot. The test requires at least one wait and one replacement. |
+| `N7` | `K2` to `K5` and `D1` hold when a server encodes a snapshot one chunk at a time while it handles other events, stores a received snapshot from the bytes that it received, and decodes its stored snapshot one chunk at a time at a restart. | `SIM` | Every run stores snapshots in chunks. The write-ahead log workload also reads them in chunks. `wal_backend_test_` requires at least one snapshot that was encoded, more than two chunks for each such snapshot on average, and at least one snapshot stored from received bytes. |
+| `N8` | A sender offers the encoding of a received snapshot to a receiver, keeps it while a receiver reads it, and discards it when the snapshot is stored and no receiver reads it. The sender refuses an encoding below its snapshot index. | `UNIT` | `peace_transfer_tests`. |
+| `N9` | The write-ahead log keeps the writes that are made between the chunks of a snapshot. A snapshot that stops after any chunk, or that is completed with another CRC, leaves the previous checkpoint. A failed operation during a snapshot, a change of any byte of a checkpoint, and a record length larger than the rest of the checkpoint are errors. | `UNIT` | `peace_storage_wal_tests`: `stream_checkpoint_test`, `incomplete_stream_test`, `failed_stream_test`, `damaged_stream_checkpoint_test`, `oversized_record_length_test`. |
+| `N10` | `peace_snapshot` returns the snapshot that it encoded, for a map, for another term and for a machine with part callbacks. It refuses every truncated encoding of a small snapshot, and an encoding followed by further bytes. | `UNIT` | `peace_snapshot_tests`: 7 states with chunks of 5, 100, 4096 and 16777216 bytes. |
 
 ## Simulation workloads
 
@@ -277,9 +277,9 @@ changes that must make it fail.
 | `PORC` | Planted bugs | 3 |
 | `JEPSEN` | Nodes that answer reads from local state (`--stale-reads`) | 1 |
 
-`TRACE` rejects 30 of 30 runs with quorums that do not intersect, 22 of 30
-runs with a server that keeps its incarnation after it loses its disk, 7
-of 60 runs without the snapshot guard, and 6 of 60 runs with a deposed
+`TRACE` rejects 30 of 30 runs with quorums that do not intersect, 25 of 30
+runs with a server that keeps its incarnation after it loses its disk, 15
+of 60 runs without the snapshot guard, and 4 of 60 runs with a deposed
 leader that does not step down.
 
 ## Not verified
@@ -350,9 +350,9 @@ leader that does not step down.
 | Method | Command | Time | Runs in GitHub Actions | Last recorded run |
 |---|---|---|---|---|
 | `UNIT` | `make test` | seconds | Yes, on each push | |
-| `SIM` | `make dst` | about 7 minutes | Yes, on each push | |
+| `SIM` | `make dst` | about 11 minutes | Yes, on each push | |
 | `TRACE` | `make trace` | about 7 minutes | Yes, on each push | |
-| `PORC` | `make porcupine` | about 11 minutes | No. One history needs 17 GB of memory. | 2026-12-22: 10 tests passed in 7 min 52 s. |
+| `PORC` | `make porcupine` | about 11 minutes | No. One history needs 17 GB of memory. | 2026-12-22: 10 tests passed in 3 min 13 s. |
 | `TLC`, quick set | `make tlc` | a few minutes | Yes, on each change in `formal/` | 2026-11-14, [formal/checked.tsv](formal/checked.tsv) |
 | `TLC`, long set | `make tlc-long` | about 2.5 hours | On a manual start | 2026-11-14, [formal/checked.tsv](formal/checked.tsv) |
 | `TLC`, `ReconfigThreeIndexes` | `make tlc-soak` | about 8 hours | No | 2026-11-15, [formal/checked.tsv](formal/checked.tsv) |

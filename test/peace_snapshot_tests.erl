@@ -64,8 +64,8 @@ damaged_test() ->
     ?assertEqual(damaged, decode(?PLAIN, {[Bytes, <<0>>], 0, 0})),
     ?assertEqual(damaged, decode(?PLAIN, {[Bytes, Bytes], 0, 0})),
     ?assertEqual(damaged, decode(?PLAIN, {[<<3:64, "abc">>], 0, 0})),
-    Later = term_to_binary({peace_snapshot, 2, map}),
-    ?assertEqual(damaged, decode(?PLAIN, {[<<(byte_size(Later)):64>>, Later], 0, 0})).
+    Unknown = term_to_binary({peace_snapshot, unknown}),
+    ?assertEqual(damaged, decode(?PLAIN, {[<<(byte_size(Unknown)):64>>, Unknown], 0, 0})).
 
 %% A machine without the callbacks cannot read parts that the callbacks
 %% returned.
@@ -73,12 +73,20 @@ missing_callbacks_test() ->
     Encoding = encode(?PARTS, snapshot({state, 1, #{a => 1}}), 100),
     ?assertEqual(damaged, decode(?PLAIN, Encoding)).
 
-%% The first byte tells this format from an encoding of `peace_chunks'.
-first_byte_test() ->
-    {[First | _], _Size, _Crc} = encode(?PLAIN, snapshot(#{}), 100),
-    ?assertMatch(<<0, _/binary>>, iolist_to_binary(First)),
-    {[Whole | _], _} = peace_chunks:encode(snapshot(#{}), 100),
-    ?assertMatch(<<131, _/binary>>, iolist_to_binary(Whole)).
+%% `divide/2' returns chunks of one size that decode to the snapshot.
+divide_test() ->
+    Snapshot = snapshot(#{a => binary:copy(<<"x">>, 200)}),
+    {Chunks, Size, _Crc} = encode(?PLAIN, Snapshot, 100),
+    Bytes = iolist_to_binary(Chunks),
+    lists:foreach(
+        fun(ChunkBytes) ->
+            Divided = peace_snapshot:divide(Bytes, ChunkBytes),
+            ?assert(lists:all(fun(Chunk) -> byte_size(Chunk) =:= ChunkBytes end, lists:droplast(Divided))),
+            ?assert(byte_size(lists:last(Divided)) > 0),
+            ?assertEqual({ok, Snapshot}, peace_snapshot:decode(?PLAIN, Divided))
+        end,
+        [1, 64, Size - 1, Size, Size + 1]
+    ).
 
 snapshot(MachineState) ->
     Sessions = #{{client, N} => {window, N, #{N => {reply, N}}, N} || N <- lists:seq(1, 50)},
@@ -93,17 +101,7 @@ collect({done, Size, Crc}, Chunks) ->
     {lists:reverse(Chunks), Size, Crc}.
 
 decode(Machine, {Chunks, _Size, _Crc}) ->
-    add(Chunks, peace_snapshot:decoder(Machine)).
-
-add([], Decoder) ->
-    peace_snapshot:finish(Decoder);
-add([Chunk | Rest], Decoder) ->
-    case peace_snapshot:add(iolist_to_binary(Chunk), Decoder) of
-        {ok, Added} ->
-            add(Rest, Added);
-        damaged ->
-            damaged
-    end.
+    peace_snapshot:decode(Machine, Chunks).
 
 %% The binaries in the list of pending bytes of an encoder.
 binaries(Encoder) ->

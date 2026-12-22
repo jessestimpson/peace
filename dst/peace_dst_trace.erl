@@ -193,30 +193,70 @@ actions(Steps, Ids) ->
 %% then removes the steps that the server reported after its last
 %% `performed'. The write of a group is atomic, so either all of those steps
 %% are removed or none.
+%%
+%% A snapshot is stored separately from the write of its group. A server
+%% that is killed after the write and before the end of the snapshot
+%% recovers the promise and the entries of the group, and the earlier
+%% snapshot. This function then keeps the steps and removes the snapshot
+%% from them. See `without_snapshot/3'.
 performed(Steps) ->
-    {Kept, _Open} = lists:foldl(
+    {Performed, _Open} = lists:foldl(
         fun
             ({_N, Id, performed}, {Acc, Open}) ->
                 {Acc, Open#{Id => []}};
             (Step = {_N, Id, init, _Before, After, _Sends}, {Acc, Open}) ->
-                Lost =
+                Kept =
                     case maps:get(Id, Open, []) of
                         [{_, _, _, _, Last, _} | _] = Unfinished ->
-                            case durable(Last) =:= durable(After) of
-                                true -> [];
-                                false -> Unfinished
+                            case stored(Last, After) of
+                                all -> Acc;
+                                all_but_snapshot -> without_snapshot(Unfinished, After, Acc);
+                                nothing -> Acc -- Unfinished
                             end;
                         [] ->
-                            []
+                            Acc
                     end,
-                {[Step | Acc -- Lost], Open#{Id => []}};
+                {[Step | Kept], Open#{Id => []}};
             (Step = {_N, Id, _Event, _Before, _After, _Sends}, {Acc, Open}) ->
                 {[Step | Acc], Open#{Id => [Step | maps:get(Id, Open, [])]}}
         end,
         {[], #{}},
         Steps
     ),
-    lists:reverse(Kept).
+    lists:reverse(Performed).
+
+%% Compares the state after the last step of a group with the state that the
+%% server recovered, and returns the part of the group that was stored.
+stored(Last = #{promised := Promised, log := Log, snap := Snap}, Recovered) ->
+    #{promised := RecoveredPromised, log := RecoveredLog, snap := RecoveredSnap} = Recovered,
+    AboveSnap = maps:filter(fun(I, _Entry) -> I > Snap end, RecoveredLog),
+    case durable(Last) =:= durable(Recovered) of
+        true ->
+            all;
+        false when RecoveredSnap < Snap, RecoveredPromised =:= Promised, AboveSnap =:= Log ->
+            all_but_snapshot;
+        false ->
+            nothing
+    end.
+
+%% Changes the state after each step of `Unfinished' to the state in which
+%% the snapshot was not taken: the snapshot index is the recovered index, and
+%% the entries that the snapshot covers are the recovered entries.
+without_snapshot(Unfinished, #{log := RecoveredLog, snap := RecoveredSnap}, Steps) ->
+    lists:map(
+        fun(Step = {N, Id, Event, Before, After = #{log := Log, snap := Snap}, Sends}) ->
+            case Snap > RecoveredSnap andalso lists:member(Step, Unfinished) of
+                true ->
+                    Covered = maps:filter(fun(I, _Entry) -> I =< Snap end, RecoveredLog),
+                    {N, Id, Event, Before, After#{log := maps:merge(Covered, Log), snap := RecoveredSnap}, Sends};
+                false ->
+                    Step
+            end;
+            (Performed) ->
+                Performed
+        end,
+        Steps
+    ).
 
 durable(View) ->
     maps:with([promised, log, snap], View).

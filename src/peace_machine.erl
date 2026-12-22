@@ -71,12 +71,11 @@
 %%
 %% == State in parts ==
 %%
-%% `peace_server' does not use these callbacks yet. It encodes a snapshot as
-%% one term. See "Bound the memory that a snapshot needs" in ROADMAP.md.
-%%
-%% `peace_snapshot' encodes and decodes a snapshot one part at a time. A
-%% machine can state how its state is divided into parts, with five optional
-%% callbacks. A machine exports all five or none of them.
+%% `peace_server' stores a snapshot, sends it to another server and recovers
+%% it in the encoding of `peace_snapshot'. `peace_snapshot' encodes and
+%% decodes a snapshot one part at a time. A machine can state how its state
+%% is divided into parts, with five optional callbacks. A machine exports
+%% all five or none of them.
 %%
 %% <ul>
 %% <li>`parts_begin/1' returns a cursor for the given state.</li>

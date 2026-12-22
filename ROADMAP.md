@@ -232,8 +232,8 @@ scope depends on the results of milestone 1.
             file and receive them into a file.
             - [x] Machine callbacks, and an encoder and a decoder that
                   handle one part at a time (`peace_snapshot`). Done on
-                  2026-12-22. The server does not use them yet. Peak memory
-                  above an empty node, one run outside a cluster, in MB:
+                  2026-12-22. Peak memory above an empty node, one run
+                  outside a cluster, in MB:
 
                   | State, 1000 MB encoded | State alone | Encode by parts to a file | Decode by parts from a file |
                   |---|---|---|---|
@@ -245,7 +245,27 @@ scope depends on the results of milestone 1.
                   heap sets the peak. 3,000,000 updates of that state
                   without a snapshot reached 9,490 MB. Only a state outside
                   the process heap avoids this.
-            - [ ] Write and read checkpoints by parts.
+            - [x] Write and read checkpoints by parts. Done on 2026-12-22.
+                  The server encodes its snapshot one chunk at a time and
+                  sends each chunk to the storage process. A restart
+                  decodes the checkpoint one chunk at a time. Transfers
+                  use the same encoding. The module `peace_chunks` and the
+                  earlier checkpoint format are removed. One server with
+                  the write-ahead log, a state of 1000 MB encoded, a
+                  snapshot every 1000 indexes and one client that puts for
+                  12 s, one run each on the benchmark machine:
+
+                  | State | Build | Puts | Peak memory, MB | p99 put, ms | Longest put, ms | Restart, ms | Peak memory of the restart, MB |
+                  |---|---|---|---|---|---|---|---|
+                  | 64 KB binaries | before | 8,484 | 2,261 | 3.7 | 164 | 730 | 2,116 |
+                  | 64 KB binaries | after | 19,759 | 1,714 | 2.2 | 285 | 743 | 1,230 |
+                  | 1 KB binaries | before | 6,209 | 3,949 | 2.3 | 743 | 993 | 2,439 |
+                  | 1 KB binaries | after | 28,079 | 1,963 | 1.1 | 161 | 1,260 | 1,424 |
+                  | small tuples | before | 4,000 | 12,583 | 1.7 | 3,315 | 3,665 | 7,565 |
+                  | small tuples | after | 21,187 | 5,796 | 1.1 | 772 | 6,257 | 4,829 |
+
+                  "Before" is commit ed6c8a8. The restart of a map of small
+                  tuples takes longer, because the map is built from parts.
             - [ ] Send transfers from a file and receive them into a file.
 - [ ] Evaluate a transport that is separate from Erlang distribution for
       large messages.
