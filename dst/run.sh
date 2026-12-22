@@ -1,24 +1,30 @@
 #!/bin/sh
-# Runs the simulation suite, dst/peace_dst_tests.erl. Each test runs in an
+# Runs the simulation suite, dst/peace_dst_tests.erl, or the trace
+# validation suite, dst/peace_dst_trace_tests.erl. Each test runs in an
 # Erlang node of its own, and several nodes run at the same time.
 #
-# Usage: dst/run.sh [-j JOBS] [TEST...]
+# Usage: dst/run.sh [-t] [-j JOBS] [TEST...]
 #
+#   -t       Runs the trace validation suite. The default is the simulation
+#            suite.
 #   -j JOBS  The number of nodes that run at the same time. The default is
 #            the number of processors minus 2, and at least 1.
-#   TEST     The name of a test of peace_dst_tests, for example
-#            churn_test_. The default is every test.
+#   TEST     The name of a test of the suite, for example churn_test_. The
+#            default is every test.
 #
-# Each node has one scheduler thread and a disk directory of its own. The
-# output of each test is in _build/dst-logs/TEST.log. The exit status is 0
-# if every test passed.
+# Each node has one scheduler thread and a disk directory of its own. LOGS
+# is _build/dst-logs, or _build/trace-logs with -t. The output of each test
+# is in LOGS/TEST.log. The exit status is 0 if every test passed.
 #
 # The tests that took longest in the previous run start first. The times of
-# the previous run are in _build/dst-logs/times.
+# the previous run are in LOGS/times.
 set -e
 cd "$(dirname "$0")/.."
 build=_build/dst+test
-logs=_build/dst-logs
+# The script calls itself with `--one' for each test. The two variables tell
+# that call which suite runs.
+module=${PEACE_DST_MODULE:-peace_dst_tests}
+logs=${PEACE_DST_LOGS:-_build/dst-logs}
 paths="-pa $PWD/$build/lib/peace/ebin -pa $PWD/$build/lib/peace/dst"
 # eta is a checkout in `_checkouts/eta', or a dependency that rebar3 has
 # fetched.
@@ -36,7 +42,7 @@ if [ "$1" = "--one" ]; then
     status=ok
     # shellcheck disable=SC2086
     PEACE_DST_DISK_DIR=$disk erl +S 1 -noshell $paths -eval "
-        case eunit:test({generator, peace_dst_tests, $name}, [verbose]) of
+        case eunit:test({generator, $module, $name}, [verbose]) of
             ok -> halt(0);
             _ -> halt(1)
         end." >"$logs/$name.log" 2>&1 || status=FAILED
@@ -49,10 +55,18 @@ fi
 
 jobs=$(($( (getconf _NPROCESSORS_ONLN || echo 3) 2>/dev/null) - 2))
 [ "$jobs" -ge 1 ] || jobs=1
-if [ "$1" = "-j" ]; then
-    jobs=$2
-    shift 2
-fi
+while getopts tj: option; do
+    case $option in
+        t)
+            module=peace_dst_trace_tests
+            logs=_build/trace-logs
+            ;;
+        j) jobs=$OPTARG ;;
+        *) exit 2 ;;
+    esac
+done
+shift $((OPTIND - 1))
+export PEACE_DST_MODULE="$module" PEACE_DST_LOGS="$logs"
 
 rebar3 as dst,test compile >/dev/null
 mkdir -p "$logs"
@@ -63,7 +77,7 @@ if [ $# -gt 0 ]; then
 else
     # shellcheck disable=SC2086
     tests=$(erl -noshell $paths -eval '
-        Names = [atom_to_list(F) || {F, 0} <- peace_dst_tests:module_info(exports)],
+        Names = [atom_to_list(F) || {F, 0} <- '"$module"':module_info(exports)],
         [io:format("~s~n", [N]) || N <- Names, lists:suffix("_test_", N)],
         halt().')
 fi

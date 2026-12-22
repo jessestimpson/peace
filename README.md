@@ -536,8 +536,8 @@ peace is verified at six levels.
 | Level | What it checks | Command | Time |
 |---|---|---|---|
 | Unit tests | The protocol core and the supporting modules | `make test` | seconds |
-| Deterministic simulation | The real server processes under faults | `make dst` | about 11 minutes |
-| Trace validation | That simulated runs are behaviours of the TLA+ model | `make trace` | about 7 minutes |
+| Deterministic simulation | The real server processes under faults | `make dst` | about 7 minutes |
+| Trace validation | That simulated runs are behaviours of the TLA+ model | `make trace` | about 2 minutes |
 | Linearizability checking | The client histories of simulated runs, with Porcupine | `make porcupine` | about 11 minutes |
 | Jepsen test | A key-value store on five Docker nodes under partitions, kills, pauses and membership changes | `make jepsen` | minutes per run |
 | Model checking | The TLA+ models of the protocol | `make tlc`, `make ind`, `make tlc-long` | minutes to hours |
@@ -879,7 +879,7 @@ GitHub Actions runs two workflows, with Erlang/OTP 28.3 on
 | [CI](.github/workflows/ci.yml) | Unit tests | `make compile`, `make test` | Each push to `main` and each pull request |
 | CI | Dialyzer | `make dialyzer` | Each push to `main` and each pull request |
 | CI | Deterministic simulation | `dst/run.sh -j N`, with N the number of processors of the runner | Each push to `main` and each pull request |
-| CI | Trace validation | `make trace` | Each push to `main` and each pull request |
+| CI | Trace validation | `dst/run.sh -t -j N` | Each push to `main` and each pull request |
 | [Model check](.github/workflows/model.yml) | TLC | `formal/check_all.sh quick` | Each push to `main` and each pull request that changes a file in `formal/` |
 | Model check | TLC | `formal/check_all.sh long` | A manual start of the workflow with the set `long` |
 
@@ -899,9 +899,9 @@ The levels that GitHub Actions does not run are:
 ```
 make test       # unit tests
 make bench      # benchmarks on separate Erlang nodes, about 20 minutes
-make dst        # deterministic simulation, about 11 minutes on a machine with 10 processors
+make dst        # deterministic simulation, about 7 minutes on a machine with 10 processors
 make dst-serial # the same tests one after another in one Erlang node
-make trace      # trace validation, about 7 minutes
+make trace      # trace validation, about 2 minutes on the same machine
 make porcupine  # linearizability checking with Porcupine, about 11 minutes
 make tlc        # quick TLC configs, a few minutes
 make ind        # inductive invariant with Apalache, about 3 minutes
@@ -911,10 +911,11 @@ make tlc-soak   # the three-index membership config, about 8 hours
 
 Requirements:
 
-- `make dst` runs [dst/run.sh](dst/run.sh). Each test runs in an Erlang
-  node of its own, and 8 nodes run at the same time on a machine with 10
-  processors. `dst/run.sh -j JOBS TEST...` sets the number of nodes and
-  selects tests. The output of each test is in `_build/dst-logs/`.
+- `make dst` runs [dst/run.sh](dst/run.sh), and `make trace` runs
+  `dst/run.sh -t`. Each test runs in an Erlang node of its own, and 8 nodes
+  run at the same time on a machine with 10 processors. `dst/run.sh -j JOBS
+  TEST...` sets the number of nodes and selects tests. The output of each
+  test is in `_build/dst-logs/` or `_build/trace-logs/`.
 - `make dst` and `make trace` need eta. The `dst` profile of `rebar.config`
   declares it as a git dependency and fixes its commit, because `rebar.lock`
   does not hold the dependencies of a profile. For local development, link

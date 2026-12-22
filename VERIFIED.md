@@ -350,8 +350,8 @@ leader that does not step down.
 | Method | Command | Time | Runs in GitHub Actions | Last recorded run |
 |---|---|---|---|---|
 | `UNIT` | `make test` | seconds | Yes, on each push | |
-| `SIM` | `make dst` | about 11 minutes | Yes, on each push | |
-| `TRACE` | `make trace` | about 7 minutes | Yes, on each push | |
+| `SIM` | `make dst` | about 7 minutes | Yes, on each push | |
+| `TRACE` | `make trace` | about 2 minutes | Yes, on each push | |
 | `PORC` | `make porcupine` | about 11 minutes | No. One history needs 17 GB of memory. | 2026-12-22: 10 tests passed in 3 min 13 s. |
 | `TLC`, quick set | `make tlc` | a few minutes | Yes, on each change in `formal/` | 2026-11-14, [formal/checked.tsv](formal/checked.tsv) |
 | `TLC`, long set | `make tlc-long` | about 2.5 hours | On a manual start | 2026-11-14, [formal/checked.tsv](formal/checked.tsv) |

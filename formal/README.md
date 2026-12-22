@@ -481,7 +481,8 @@ The 50 runs of the first three workloads contain about 38 thousand actions
 and include every action of the model. The actions of the other 200 runs
 were not counted. `make trace` also runs four planted bugs, which must be
 rejected.
-TLC takes about one second per run.
+TLC takes less than one second per run, and `make trace` runs several tests
+at the same time.
 
 Because trace validation checks the code against the model, the long TLC
 runs do not need to be repeated when only the code changes.

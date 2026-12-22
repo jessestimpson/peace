@@ -104,4 +104,13 @@ jobs:
           java-version: "21"
 
       - name: Trace validation
-        run: make trace
+        run: dst/run.sh -t -j "$(nproc)"
+
+      - name: Upload the output of the tests
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: trace-logs
+          path: |
+            _build/trace-logs/*.log
+            _build/trace-logs/times*
