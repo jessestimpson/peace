@@ -477,7 +477,8 @@ founder_without_configuration_is_caught_test_() ->
 %%
 %% In the seeds above 300000, a server is started a second time while its
 %% first start is in progress. An earlier version of the harness then
-%% expected a server to be passive that was not passive. The seeds depend
+%% expected a server to be passive that was not passive. In seed 104 both
+%% starts happen after the cluster was formed. The seeds depend
 %% on the schedule. After a change of the schedule, a seed can be a run
 %% without that sequence.
 passive_test_() ->

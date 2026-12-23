@@ -784,15 +784,15 @@ Results:
 
 | Workload | Runs | Operations checked | Result |
 |---|---|---|---|
-| Faults, 3 servers | 40 | 2,281 | linearizable |
-| Churn, 5 servers | 30 | 1,321 | linearizable |
-| `{counting, 4, 2}`, 5 servers | 30 | 1,642 | linearizable |
-| Read leases, clocks 6% fast | 30 | 1,136 | linearizable |
-| Membership change | 30 | 1,052 | linearizable |
-| Gates | 100 | 3,981 | linearizable |
-| Passive servers and gates | 100 | 2,962 | linearizable |
-| Formation with a machine state, on the first founder | 100 | 4,594 | linearizable |
-| Formation with a machine state, with membership change | 60 | 2,153 | linearizable |
+| Faults, 3 servers | 40 | 2,228 | linearizable |
+| Churn, 5 servers | 30 | 1,391 | linearizable |
+| `{counting, 4, 2}`, 5 servers | 30 | 1,287 | linearizable |
+| Read leases, clocks 6% fast | 30 | 1,382 | linearizable |
+| Membership change | 30 | 1,432 | linearizable |
+| Gates | 100 | 3,420 | linearizable |
+| Passive servers and gates | 100 | 2,855 | linearizable |
+| Formation with a machine state, on the first founder | 100 | 5,304 | linearizable |
+| Formation with a machine state, with membership change | 60 | 2,790 | linearizable |
 
 Three planted bugs confirm that Porcupine can reject a history:
 

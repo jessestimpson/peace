@@ -866,17 +866,17 @@ range(Tab, I) ->
     {max(1, Level), Level + 1}.
 
 restart(I, S = #{configs := Configs, tab := Tab}) ->
+    %% A server registers its name some steps after its restarter process is
+    %% created. Two starts of a server can therefore be in progress, and
+    %% either start can succeed. In a run with `passive', the two starts can
+    %% differ in `passive', and the harness then does not know whether the
+    %% server is passive. Such a run therefore has one start in progress.
+    IsStarting = maps:get(passive, S) andalso is_starting(Tab, I),
     case server_pid(I) of
-        undefined ->
+        undefined when not IsStarting ->
             %% A server that is started after the cluster was formed, and
-            %% that was not activated, is passive. An earlier start of the
-            %% server can still be in progress, because a server registers
-            %% its name some steps after its restarter process is created.
-            %% The earlier start then decides whether the server is passive,
-            %% so this start uses the ordinary configuration.
-            Passive =
-                maps:get(passive, S) andalso maps:get(formed, S) andalso
-                    not ets:member(Tab, {activated, I}) andalso not is_starting(Tab, I),
+            %% that was not activated, is passive.
+            Passive = maps:get(passive, S) andalso maps:get(formed, S) andalso not ets:member(Tab, {activated, I}),
             Config0 =
                 case {Passive, maps:get(mode, S)} of
                     {true, passive_ignored} ->
@@ -901,7 +901,7 @@ restart(I, S = #{configs := Configs, tab := Tab}) ->
             ok = eta_net:place(node_name(I), [Pid]),
             true = ets:insert(Tab, {{restarter, I}, Pid}),
             S#{sups := maps:get(sups, S) ++ [Pid]};
-        _Running ->
+        _RunningOrStarting ->
             S
     end.
 
