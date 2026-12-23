@@ -8,6 +8,8 @@
 %%   - The sweep checks each run. The suite also checks totals over all runs
 %%     of a test, for example the number of snapshots.
 %%   - The sweep does not run the planted bugs by default.
+%%   - The sweep discards an unreliable run if a second run of the seed
+%%     passes. See `judge/2'.
 %%
 %% `workloads/0' repeats the configurations of the suite. A new workload of
 %% the suite is added to `workloads/0' by hand.
@@ -107,8 +109,9 @@ ids(Is) ->
 %%   Deadline  no run starts after this time, in seconds of Unix time
 %%
 %% Writes one JSON object for each failure to `Dir/failures-First.jsonl' and
-%% the number of runs to `Dir/runs-First'. The exit status is 0 if the
-%% results are complete, whether or not a run failed.
+%% the number of runs to `Dir/runs-First'. Prints one line that starts with
+%% `DISCARDED' for each discarded run. The exit status is 0 if the results
+%% are complete, whether or not a run failed.
 main() ->
     [Dir, Name, First0, Count, Deadline0] = init:get_plain_arguments(),
     First = list_to_integer(First0),
@@ -150,18 +153,25 @@ run_all([{{Name, Options}, Seed} | Runs], Deadline, Watchdog, Failures, Done) ->
             case run(Options(Seed)) of
                 ok ->
                     run_all(Runs, Deadline, Watchdog, Failures, Done + 1);
-                {failed, Kind, Check, Detail} ->
+                First = {failed, _, _, _} ->
                     %% The run is repeated in the same node. A seed
                     %% determines a run, so a second result that differs
                     %% shows a fault of the simulation.
                     Watchdog ! {run, Name, Seed, Done},
-                    Again =
-                        case run(Options(Seed)) of
-                            {failed, Kind, Check, _} -> true;
-                            _ -> false
-                        end,
-                    ok = record(Failures, Name, Seed, Kind, Check, Detail, Again),
-                    run_all(Runs, Deadline, Watchdog, Failures, Done + 1);
+                    Second = run(Options(Seed)),
+                    case judge(First, Second) of
+                        {discard, Detail} ->
+                            io:format("DISCARDED ~s seed ~b: ~0tp~n", [Name, Seed, Detail]);
+                        {report, Kind, Check, Detail, Reproduced} ->
+                            ok = record(Failures, Name, Seed, Kind, Check, Detail, Reproduced)
+                    end,
+                    case Second of
+                        {exception, Detail2} ->
+                            ok = record(Failures, Name, Seed, harness, exception, Detail2, false),
+                            Done + 1;
+                        _ ->
+                            run_all(Runs, Deadline, Watchdog, Failures, Done + 1)
+                    end;
                 {exception, Detail} ->
                     %% An exception can leave processes behind, so this node
                     %% runs no further seed.
@@ -169,6 +179,23 @@ run_all([{{Name, Options}, Seed} | Runs], Deadline, Watchdog, Failures, Done) ->
                     Done + 1
             end
     end.
+
+%% Decides what the sweep does with a failed run, from the results of the run
+%% and of a second run of the same seed.
+%%
+%% The check `suspect_run' means that no invariant was violated, but that the
+%% real clock decided a part of the schedule, for example because the machine
+%% stopped the node for a time. Such a run is discarded if the second run
+%% passes. If the second run has another failure, the sweep reports the
+%% failure of the second run.
+judge({failed, _, suspect_run, Detail}, ok) ->
+    {discard, Detail};
+judge({failed, _, suspect_run, _}, {failed, Kind, Check, Detail}) when Check =/= suspect_run ->
+    {report, Kind, Check, Detail, false};
+judge({failed, Kind, Check, Detail}, {failed, Kind, Check, _}) ->
+    {report, Kind, Check, Detail, true};
+judge({failed, Kind, Check, Detail}, _) ->
+    {report, Kind, Check, Detail, false}.
 
 %% The kind of a failure is one of:
 %%   safety       an invariant was violated

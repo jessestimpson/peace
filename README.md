@@ -900,6 +900,12 @@ The badge "Nightly sweep" at the top of this file shows the result of the
 latest sweep of `main`. The badge shows a failure if a run failed or if the
 sweep did not complete.
 
+A run is unreliable if the real clock decided a part of the schedule, for
+example because the runner stopped the node for a time. If an unreliable run
+violated no invariant, the sweep runs the seed again. The sweep discards the
+unreliable run if the second run passes. The log of the job "Report failures"
+has the number of discarded runs.
+
 The sweep reports failures in issues with the label `nightly`:
 
 - Failures with the same workload and the same check belong to one issue. A
