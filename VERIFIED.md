@@ -226,7 +226,7 @@ model is one incarnation of a server.
 
 | Id | Property | Method | Bound |
 |---|---|---|---|
-| `E1` | While a server is passive, or its gate is closed, the promise of the server does not change and the server accepts no entry (`silent_accepts_nothing`). | `SIM` | 400 runs with passive servers, 500 runs with gates. |
+| `E1` | While a server is passive, or its gate is closed, the promise of the server does not change and the server accepts no entry (`silent_accepts_nothing`). | `SIM` | 404 runs with passive servers, 500 runs with gates. |
 | `E2` | A run with passive servers or gates is a behaviour of `FlexiblePaxos.tla`, which has no passive server and no gate. | `TRACE` | 200 of the 250 runs of `K1`. |
 | `E3` | Client histories are linearizable with gates, with passive servers, and with formation with a machine state. | `PORC` | 100, 100 and 160 runs. |
 | `E4` | `K2` to `K5` hold for a cluster that is formed with a machine state, on every founder or on the first founder only. | `SIM` | 500 runs, with restarts, lost disks and membership changes. |

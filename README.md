@@ -557,7 +557,7 @@ table gives the level at which each one is checked.
 | Incarnation from the storage backend | 1 test | 80 runs of the storage loss workload | no | no |
 | Formation with known members | 1 test | The runs that form one founder of the cluster. They call the servers directly and not `peace:form_cluster/3`. | no | no |
 | Formation with a machine state | 2 tests | 500 runs, with restarts, lost disks and membership changes, and 1 planted bug | no | 160 runs |
-| Passive server | 2 tests | 400 runs and 1 planted bug | 100 runs | 100 runs |
+| Passive server | 2 tests | 404 runs and 1 planted bug | 100 runs | 100 runs |
 | Gate | 3 tests | 500 runs and 1 planted bug | 140 runs | 200 runs |
 
 - Trace validation checks the claim that a passive server, and a server

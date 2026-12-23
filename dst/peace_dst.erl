@@ -869,8 +869,14 @@ restart(I, S = #{configs := Configs, tab := Tab}) ->
     case server_pid(I) of
         undefined ->
             %% A server that is started after the cluster was formed, and
-            %% that was not activated, is passive.
-            Passive = maps:get(passive, S) andalso maps:get(formed, S) andalso not ets:member(Tab, {activated, I}),
+            %% that was not activated, is passive. An earlier start of the
+            %% server can still be in progress, because a server registers
+            %% its name some steps after its restarter process is created.
+            %% The earlier start then decides whether the server is passive,
+            %% so this start uses the ordinary configuration.
+            Passive =
+                maps:get(passive, S) andalso maps:get(formed, S) andalso
+                    not ets:member(Tab, {activated, I}) andalso not is_starting(Tab, I),
             Config0 =
                 case {Passive, maps:get(mode, S)} of
                     {true, passive_ignored} ->
@@ -893,9 +899,19 @@ restart(I, S = #{configs := Configs, tab := Tab}) ->
             %% the node of the restarter process.
             Pid = eta_run:spawn_op(fun() -> peace_dst_client:restart(Config) end),
             ok = eta_net:place(node_name(I), [Pid]),
+            true = ets:insert(Tab, {{restarter, I}, Pid}),
             S#{sups := maps:get(sups, S) ++ [Pid]};
         _Running ->
             S
+    end.
+
+%% Whether the last restarter process of a server that has no registered
+%% name still runs. The process then starts the server. A kill of the node
+%% also kills the process.
+is_starting(Tab, I) ->
+    case ets:lookup(Tab, {restarter, I}) of
+        [{_Key, Pid}] -> is_process_alive(Pid);
+        [] -> false
     end.
 
 check(#{tab := Tab, ids := Ids}) ->

@@ -474,12 +474,20 @@ founder_without_configuration_is_caught_test_() ->
 %% A server that restarts after the cluster was formed is passive until a
 %% client activates it. The server is a member that sends no promise and no
 %% acceptance. The runs keep every other invariant.
+%%
+%% In the seeds above 300000, a server is started a second time while its
+%% first start is in progress. An earlier version of the harness then
+%% expected a server to be passive that was not passive. The seeds depend
+%% on the schedule. After a change of the schedule, a seed can be a run
+%% without that sequence.
 passive_test_() ->
     {timeout, ?TIMEOUT, fun() ->
         ok = peace_dst:reset_stats(),
-        sweep(lists:seq(1, 200), fun(Seed) -> opts(Seed, #{passive => true}) end),
-        sweep(lists:seq(1, 100), fun(Seed) -> opts(Seed, #{passive => true, servers => 5, quorum => {counting, 4, 2}}) end),
-        sweep(lists:seq(1, 100), fun(Seed) -> opts(Seed, #{passive => true, gates => true}) end),
+        sweep(lists:seq(1, 200) ++ [300083, 300279], fun(Seed) -> opts(Seed, #{passive => true}) end),
+        sweep(lists:seq(1, 100) ++ [300032], fun(Seed) ->
+            opts(Seed, #{passive => true, servers => 5, quorum => {counting, 4, 2}})
+        end),
+        sweep(lists:seq(1, 100) ++ [300159], fun(Seed) -> opts(Seed, #{passive => true, gates => true}) end),
         Stats = #{runs := Runs, acknowledged := Acked} = peace_dst:stats(),
         ?debugFmt("passive: ~p", [maps:with([runs, acknowledged, passive_starts, activations, silent_checks], Stats)]),
         ?assert(Acked >= Runs * 3, Stats),
