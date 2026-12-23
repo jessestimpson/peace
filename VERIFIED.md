@@ -167,7 +167,7 @@ Bounds of the protocol model:
 |---|---|---|---|
 | `L1` | The client history of appends and consistent reads is linearizable. | `PORC` | 520 simulated runs, 22,089 operations. Workloads: faults, churn, `{counting, 4, 2}`, read leases with clocks 6 per cent fast, membership change, gates, passive servers, formation with a machine state. |
 | `L2` | A consistent query returns a prefix of the decided log that contains every value acknowledged before the query was issued (`linearizable_read`). | `SIM` | Every run. |
-| `L3` | The history of each key of a key-value store on real nodes is linearizable under partitions, kills, pauses, membership changes and changes of the quorum system. | `JEPSEN` | 15 runs of 30 to 300 seconds on 2026-11-12 to 2026-11-14, with majority, `{counting, 4, 2}`, `{counting, 2, 4}`, grid and weighted quorums. |
+| `L3` | The history of each key of a key-value store on real nodes is linearizable under partitions, kills, pauses, membership changes and changes of the quorum system. | `JEPSEN` | 25 runs of 30 to 300 seconds, with majority, `{counting, 4, 2}`, `{counting, 2, 4}`, grid and weighted quorums: 15 runs on 2026-11-12 to 2026-11-14, and 10 runs on 2026-12-23 on commit `b786b60`. Porcupine found the 215 keys of the 10 runs linearizable. Knossos ran out of memory on 5 of these keys. |
 | `L4` | The same as `L3`, over 24 hours. | `JEPSEN` | 135 runs of 600 seconds on commit `4d31a87`. 9,070 keys, 444,796 acknowledged operations. Porcupine found every key linearizable. Knossos checked 81 runs completely and ran out of memory on 161 keys in the other 54 runs. |
 
 ### Sessions
@@ -187,7 +187,7 @@ verified".
 |---|---|---|---|
 | `R1` | A read that a leader answers under a lease is linearizable when clock rates are within assumption `A5`. | `SIM`, `PORC`, `UNIT` | `SIM` and `PORC`: two of three servers with clocks 6 per cent fast, 30 runs in `PORC`. `UNIT`: follower clocks 10 per cent fast. |
 | `R2` | The checks detect a read lease that is not safe. | `SIM`, `UNIT` | `SIM`: clocks that differ in rate by a factor of ten produce a violation. `UNIT`: follower clocks 25 per cent fast produce a stale read. |
-| `R3` | A read lease on real nodes with a clock rate spread of 8 per cent and wall clock skew is linearizable. | `JEPSEN` | 1 run of 300 seconds. The clock rate is changed inside peace and not in the emulator. |
+| `R3` | A read lease on real nodes with a clock rate spread of 8 per cent and wall clock skew is linearizable. | `JEPSEN` | 2 runs of 300 seconds. The clock rate is changed inside peace and not in the emulator. |
 
 ### Quorum systems
 
@@ -195,7 +195,7 @@ verified".
 |---|---|---|---|
 | `Q1` | `peace_quorum:validate/2` accepts a counting quorum system if and only if `Q1 + Q2 > N`. | `UNIT` | Every `Q1` and `Q2` for 1 to 7 members (`exhaustive_matches_arithmetic_test`). |
 | `Q2` | Quorums that do not intersect violate `C1`. Quorum intersection is therefore necessary. | `TLC`, `IND`, `SIM`, `TRACE`, `PORC` | Each method rejects the planted bug. |
-| `Q3` | A custom quorum module (`{module, Mod, Arg}`) with weights gives linearizable histories. | `JEPSEN` | 1 run of 180 seconds, and the runs with `quorums` faults. |
+| `Q3` | A custom quorum module (`{module, Mod, Arg}`) with weights gives linearizable histories. | `JEPSEN` | 2 runs of 180 seconds, and the runs with `quorums` faults. |
 
 ### Membership change
 
@@ -361,7 +361,7 @@ leader that does not step down.
 | `TLC`, long set | `make tlc-long` | about 2.5 hours | On a manual start | 2026-11-14, [formal/checked.tsv](formal/checked.tsv) |
 | `TLC`, `ReconfigThreeIndexes` | `make tlc-soak` | about 8 hours | No | 2026-11-15, [formal/checked.tsv](formal/checked.tsv) |
 | `IND` | `make ind` | about 3 minutes | No. Apalache is not in the repository. | 2026-11-11, [formal/checked_ind.tsv](formal/checked_ind.tsv) |
-| `JEPSEN` | `make jepsen`, `jepsen/soak.sh 24` | minutes per run | No | 2026-11-20, commit `4d31a87` |
+| `JEPSEN` | `make jepsen`, `jepsen/soak.sh 24` | minutes per run | No | 2026-12-23, commit `b786b60`: 10 runs of 30 to 300 seconds. The last soak test of 24 hours is of 2026-11-20, commit `4d31a87`. |
 
 GitHub Actions also runs the workloads of `SIM` each night on new seeds, with
 `dst/sweep.sh`. The bounds of the entries in this file do not include those

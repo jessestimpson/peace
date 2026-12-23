@@ -125,6 +125,8 @@ a linearization of the history of the key.
 
 ## Results
 
+### Results of 2026-11-12 to 2026-11-14
+
 The runs were performed on 2026-11-12, on one Apple M4 Mac, with Docker
 Desktop 20.10.8 (4 CPUs, 1.94 GB of memory for all six containers) and
 Erlang/OTP 28.
@@ -171,6 +173,37 @@ were sent in that run was not counted.
 The run with a clock rate spread of 100% is outside the assumption of read
 leases. The run found no violation. It therefore does not show that the
 test can detect a lease that is held for too long.
+
+### Results of 2026-12-23
+
+The runs were performed on commit `b786b60`, after the changes to snapshots
+and to the election of a leader. The machine and the versions are the same,
+and Docker had 7.8 GB of memory.
+
+| Quorum system | Nodes | Faults | Duration | Operations ok | Operations failed | Operations with unknown outcome | Fault operations | Keys | Result |
+|---|---|---|---|---|---|---|---|---|---|
+| `majority`, small snapshots | 5 | partition, kill, pause | 30 s | 201 | 362 | 21 | 9 | 4 | linearizable |
+| `majority`, small snapshots | 5 | partition, kill, pause, members | 300 s | 1,608 | 2,944 | 181 | 81 | 24 | linearizable, 2 keys checked only by Porcupine |
+| `majority`, small snapshots, with `--sessions` | 5 | partition, kill, pause, members | 300 s | 1,196 | 3,467 | 154 | 81 | 26 | linearizable |
+| `{counting, 4, 2}`, small snapshots | 5 | partition, kill, pause | 180 s | 981 | 1,690 | 102 | 40 | 15 | linearizable, 3 keys checked only by Porcupine |
+| `majority` | 5 | partition, kill, pause | 180 s | 1,101 | 1,891 | 61 | 35 | 16 | linearizable |
+| `majority` | 5 | partition, kill, pause, quorums; interval 20 s | 300 s | 1,026 | 4,174 | 87 | 47 | 28 | linearizable |
+| `majority`, read leases of 100 ms, clock rate spread 8%, wall clock skew | 5 | partition, kill, pause | 300 s | 1,905 | 2,645 | 121 | 67 | 24 | linearizable |
+| `{counting, 2, 4}`, 50 operations per key | 5 | partition, kill, pause | 180 s | 559 | 1,627 | 171 | 38 | 48 | linearizable |
+| `{grid, Rows}`, two rows of two | 4 | partition, kill, pause | 180 s | 1,008 | 2,036 | 34 | 37 | 16 | linearizable |
+| weighted, weights 2, 1, 1, 1, 1 | 5 | partition, kill, pause | 180 s | 920 | 1,626 | 120 | 39 | 14 | linearizable |
+| `majority`, with `--stale-reads` | 5 | partition | 120 s | 1,604 | 598 | 48 | 15 | 12 | not linearizable, as expected |
+
+"Small snapshots" means `--snapshot-interval 20 --chunk-bytes 64`. The
+number of snapshots that were sent was not counted.
+
+Knossos ran out of memory on 5 keys. `jepsen/recheck.sh 20261223T2230` found
+the 215 keys of the first ten runs linearizable, and the 12 keys of the run
+with `--stale-reads` not linearizable.
+
+The two runs with `members` had 7 confirmed changes out of 37 requests. The
+run with `quorums` had 4 confirmed changes out of 12 requests: 2 to
+majority, 1 to counting and 1 to a grid.
 
 ## Soak test
 
