@@ -866,8 +866,14 @@ range(Tab, I) ->
     {max(1, Level), Level + 1}.
 
 restart(I, S = #{configs := Configs, tab := Tab}) ->
+    %% A server registers its name some steps after its restarter process is
+    %% created. Two starts of a server can therefore be in progress, and
+    %% either start can succeed. In a run with `passive', the two starts can
+    %% differ in `passive', and the harness then does not know whether the
+    %% server is passive. Such a run therefore has one start in progress.
+    IsStarting = maps:get(passive, S) andalso is_starting(Tab, I),
     case server_pid(I) of
-        undefined ->
+        undefined when not IsStarting ->
             %% A server that is started after the cluster was formed, and
             %% that was not activated, is passive.
             Passive = maps:get(passive, S) andalso maps:get(formed, S) andalso not ets:member(Tab, {activated, I}),
@@ -893,9 +899,19 @@ restart(I, S = #{configs := Configs, tab := Tab}) ->
             %% the node of the restarter process.
             Pid = eta_run:spawn_op(fun() -> peace_dst_client:restart(Config) end),
             ok = eta_net:place(node_name(I), [Pid]),
+            true = ets:insert(Tab, {{restarter, I}, Pid}),
             S#{sups := maps:get(sups, S) ++ [Pid]};
-        _Running ->
+        _RunningOrStarting ->
             S
+    end.
+
+%% Whether the last restarter process of a server that has no registered
+%% name still runs. The process then starts the server. A kill of the node
+%% also kills the process.
+is_starting(Tab, I) ->
+    case ets:lookup(Tab, {restarter, I}) of
+        [{_Key, Pid}] -> is_process_alive(Pid);
+        [] -> false
     end.
 
 check(#{tab := Tab, ids := Ids}) ->

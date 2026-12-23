@@ -267,6 +267,11 @@ activate(Id) ->
 %% founders stored the configuration has a new incarnation. A second
 %% configuration with that incarnation would form a second cluster.
 %%
+%% The founders that hold the first configuration may not answer, so the
+%% client also stops if it has asked a founder to store a configuration and
+%% the incarnations that it knows now give another configuration. The
+%% client therefore asks for one configuration in a run.
+%%
 %% The client calls the servers directly, and not `peace:form_cluster/3',
 %% so that a run can form a cluster with an unsafe quorum system. See the
 %% `unsafe_quorums' mode of `peace_dst'.
@@ -287,11 +292,13 @@ form(Founders, Quorum, Attempts) ->
 form(Founders, Quorum, Attempts, Seeded) ->
     ?ETA_LABEL(former),
     put(seeded, Seeded),
-    form(Founders, Quorum, Attempts, #{}, false).
+    form(Founders, Quorum, Attempts, #{}, none, false).
 
-form(_Founders, _Quorum, 0, _Known, _Asked) ->
+%% `Requested' is the configuration that the client has asked a founder to
+%% store, or `none'.
+form(_Founders, _Quorum, 0, _Known, _Requested, _Asked) ->
     ok;
-form(Founders, Quorum, Attempts, Known0, Asked0) ->
+form(Founders, Quorum, Attempts, Known0, Requested, Asked0) ->
     {Targets, Request} =
         case get(seeded) of
             false -> {Founders, fun(Config) -> {form, Config} end};
@@ -302,11 +309,12 @@ form(Founders, Quorum, Attempts, Known0, Asked0) ->
     Known = maps:merge(Known0, maps:from_list([{Id, Member} || {Id, {ok, Member, _Config}} <- Answers])),
     New = {lists:usort(maps:values(Known)), to_members(Quorum, Known)},
     Other = [Config || {_Id, {ok, _Member, Config}} <- Answers, Config =/= none, Config =/= {final, New}],
-    case {Other, map_size(Known) =:= length(Founders)} of
-        {[_ | _], _} ->
+    Changed = Requested =/= none andalso Requested =/= New,
+    case {Other =/= [] orelse Changed, map_size(Known) =:= length(Founders)} of
+        {true, _} ->
             _ = ?ETA_LOG({former, stopped}),
             ok;
-        {[], true} ->
+        {false, true} ->
             %% Every founder is asked, also after one has not answered.
             Stored = [{Id, call(Id, Request(New), ?FORM_TIMEOUT_MS)} || Id <- Targets],
             %% The first election does not wait for an election timeout, so
@@ -327,11 +335,11 @@ form(Founders, Quorum, Attempts, Known0, Asked0) ->
                     ok;
                 _ ->
                     timer:sleep(?FORM_RETRY_MS),
-                    form(Founders, Quorum, Attempts - 1, Known, Asked)
+                    form(Founders, Quorum, Attempts - 1, Known, New, Asked)
             end;
-        {[], false} ->
+        {false, false} ->
             timer:sleep(?FORM_RETRY_MS),
-            form(Founders, Quorum, Attempts - 1, Known, Asked0)
+            form(Founders, Quorum, Attempts - 1, Known, Requested, Asked0)
     end.
 
 %% A grid is given with addresses. The configuration names members.

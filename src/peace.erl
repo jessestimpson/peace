@@ -335,7 +335,15 @@ form_cluster(ServerIds, Quorum) ->
 %%   configuration only if the configuration names the incarnation of that
 %%   server. The caller uses this key when it knows the incarnation of
 %%   every member, for example because a storage backend supplies the
-%%   incarnations. `Quorum' must name members and not addresses.</li>
+%%   incarnations. `Quorum' must name members and not addresses.
+%%
+%%   The caller must give the same members in every call that forms the
+%%   same cluster. The function does not detect that a server which it did
+%%   not reach holds another configuration. If servers lose their stored
+%%   state and the caller forms a cluster again with their new
+%%   incarnations, the new cluster can decide other values than the first
+%%   cluster at the same indexes. Use `replace_member/3' to replace a
+%%   server that has lost its stored state.</li>
 %% </ul>
 -spec form_cluster(
     [server_id()],

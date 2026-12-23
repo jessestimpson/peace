@@ -405,6 +405,12 @@ Limitations of member identity:
   state.
 - Every call of `form_cluster` for one cluster must give the same machine
   state. peace does not compare the states of different servers.
+- Every call of `form_cluster` with `members` for one cluster must give the
+  same members. The function does not detect that a server which it did not
+  reach holds another configuration. If the caller forms a cluster again
+  with the new incarnations of servers that lost their stored state, the
+  two clusters can decide different values at the same index. Use
+  `replace_member` to replace such a server.
 - A passive member does not count towards a quorum. A configuration needs
   its quorums among the other members.
 - A server calls its gate when it handles an event and when it sends a
@@ -551,7 +557,7 @@ table gives the level at which each one is checked.
 | Incarnation from the storage backend | 1 test | 80 runs of the storage loss workload | no | no |
 | Formation with known members | 1 test | The runs that form one founder of the cluster. They call the servers directly and not `peace:form_cluster/3`. | no | no |
 | Formation with a machine state | 2 tests | 500 runs, with restarts, lost disks and membership changes, and 1 planted bug | no | 160 runs |
-| Passive server | 2 tests | 400 runs and 1 planted bug | 100 runs | 100 runs |
+| Passive server | 2 tests | 404 runs and 1 planted bug | 100 runs | 100 runs |
 | Gate | 3 tests | 500 runs and 1 planted bug | 140 runs | 200 runs |
 
 - Trace validation checks the claim that a passive server, and a server
@@ -778,15 +784,15 @@ Results:
 
 | Workload | Runs | Operations checked | Result |
 |---|---|---|---|
-| Faults, 3 servers | 40 | 2,281 | linearizable |
-| Churn, 5 servers | 30 | 1,321 | linearizable |
-| `{counting, 4, 2}`, 5 servers | 30 | 1,642 | linearizable |
-| Read leases, clocks 6% fast | 30 | 1,136 | linearizable |
-| Membership change | 30 | 1,052 | linearizable |
-| Gates | 100 | 3,981 | linearizable |
-| Passive servers and gates | 100 | 2,962 | linearizable |
-| Formation with a machine state, on the first founder | 100 | 4,594 | linearizable |
-| Formation with a machine state, with membership change | 60 | 2,153 | linearizable |
+| Faults, 3 servers | 40 | 2,228 | linearizable |
+| Churn, 5 servers | 30 | 1,391 | linearizable |
+| `{counting, 4, 2}`, 5 servers | 30 | 1,287 | linearizable |
+| Read leases, clocks 6% fast | 30 | 1,382 | linearizable |
+| Membership change | 30 | 1,432 | linearizable |
+| Gates | 100 | 3,420 | linearizable |
+| Passive servers and gates | 100 | 2,855 | linearizable |
+| Formation with a machine state, on the first founder | 100 | 5,304 | linearizable |
+| Formation with a machine state, with membership change | 60 | 2,790 | linearizable |
 
 Three planted bugs confirm that Porcupine can reject a history:
 
@@ -893,6 +899,12 @@ totals over many runs that the tests of `make dst` check.
 The badge "Nightly sweep" at the top of this file shows the result of the
 latest sweep of `main`. The badge shows a failure if a run failed or if the
 sweep did not complete.
+
+A run is unreliable if the real clock decided a part of the schedule, for
+example because the runner stopped the node for a time. If an unreliable run
+violated no invariant, the sweep runs the seed again. The sweep discards the
+unreliable run if the second run passes. The log of the job "Report failures"
+has the number of discarded runs.
 
 The sweep reports failures in issues with the label `nightly`:
 

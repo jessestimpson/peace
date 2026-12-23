@@ -361,10 +361,16 @@ amnesia_is_caught_test_() ->
 %% server has a new incarnation and asks the cluster to replace the member
 %% that it was. The runs also deliver replace requests of incarnations that
 %% no longer run.
+%%
+%% In seed 375457, three of five founders lose their disk while the client
+%% repeats the formation, and the other two do not answer. An earlier
+%% version of `peace_dst_client:form/4' then formed a second cluster, which
+%% violated `agreement'. The seed depends on the schedule. After a change
+%% of the schedule, the seed can be a run without that sequence.
 storage_loss_test_() ->
     {timeout, ?TIMEOUT, fun() ->
         ok = peace_dst:reset_stats(),
-        sweep(lists:seq(1, 40), fun(Seed) -> opts(Seed, #{servers => 5, storage_loss => true}) end),
+        sweep(lists:seq(1, 40) ++ [375457], fun(Seed) -> opts(Seed, #{servers => 5, storage_loss => true}) end),
         sweep(lists:seq(1, 20), fun(Seed) ->
             opts(Seed, #{servers => 5, storage_loss => true, quorum => {grid, grid()}})
         end),
@@ -468,12 +474,21 @@ founder_without_configuration_is_caught_test_() ->
 %% A server that restarts after the cluster was formed is passive until a
 %% client activates it. The server is a member that sends no promise and no
 %% acceptance. The runs keep every other invariant.
+%%
+%% In the seeds above 300000, a server is started a second time while its
+%% first start is in progress. An earlier version of the harness then
+%% expected a server to be passive that was not passive. In seed 104 both
+%% starts happen after the cluster was formed. The seeds depend
+%% on the schedule. After a change of the schedule, a seed can be a run
+%% without that sequence.
 passive_test_() ->
     {timeout, ?TIMEOUT, fun() ->
         ok = peace_dst:reset_stats(),
-        sweep(lists:seq(1, 200), fun(Seed) -> opts(Seed, #{passive => true}) end),
-        sweep(lists:seq(1, 100), fun(Seed) -> opts(Seed, #{passive => true, servers => 5, quorum => {counting, 4, 2}}) end),
-        sweep(lists:seq(1, 100), fun(Seed) -> opts(Seed, #{passive => true, gates => true}) end),
+        sweep(lists:seq(1, 200) ++ [300083, 300279], fun(Seed) -> opts(Seed, #{passive => true}) end),
+        sweep(lists:seq(1, 100) ++ [300032], fun(Seed) ->
+            opts(Seed, #{passive => true, servers => 5, quorum => {counting, 4, 2}})
+        end),
+        sweep(lists:seq(1, 100) ++ [300159], fun(Seed) -> opts(Seed, #{passive => true, gates => true}) end),
         Stats = #{runs := Runs, acknowledged := Acked} = peace_dst:stats(),
         ?debugFmt("passive: ~p", [maps:with([runs, acknowledged, passive_starts, activations, silent_checks], Stats)]),
         ?assert(Acked >= Runs * 3, Stats),

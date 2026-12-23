@@ -226,7 +226,7 @@ model is one incarnation of a server.
 
 | Id | Property | Method | Bound |
 |---|---|---|---|
-| `E1` | While a server is passive, or its gate is closed, the promise of the server does not change and the server accepts no entry (`silent_accepts_nothing`). | `SIM` | 400 runs with passive servers, 500 runs with gates. |
+| `E1` | While a server is passive, or its gate is closed, the promise of the server does not change and the server accepts no entry (`silent_accepts_nothing`). | `SIM` | 404 runs with passive servers, 500 runs with gates. |
 | `E2` | A run with passive servers or gates is a behaviour of `FlexiblePaxos.tla`, which has no passive server and no gate. | `TRACE` | 200 of the 250 runs of `K1`. |
 | `E3` | Client histories are linearizable with gates, with passive servers, and with formation with a machine state. | `PORC` | 100, 100 and 160 runs. |
 | `E4` | `K2` to `K5` hold for a cluster that is formed with a machine state, on every founder or on the first founder only. | `SIM` | 500 runs, with restarts, lost disks and membership changes. |
@@ -302,6 +302,10 @@ leader that does not step down.
 - **A replacement that an operator requests.** `peace:replace_member/2`
   makes the replacement without a challenge. `Replace.tla` does not
   contain it.
+- **A second formation with other members.** `peace:form_cluster/3` with
+  the option `members` does not detect that a server which it did not reach
+  holds another configuration. Two clusters can then decide different
+  values at the same index. No check covers the function in this case.
 - **A data directory restored from a backup.** The directory keeps its
   incarnation and has lost the promises made after the backup.
 - **Sessions after eviction.** A copy of the first value of an evicted
@@ -352,7 +356,7 @@ leader that does not step down.
 | `UNIT` | `make test` | seconds | Yes, on each push | |
 | `SIM` | `make dst` | about 7 minutes | Yes, on each push | |
 | `TRACE` | `make trace` | about 2 minutes | Yes, on each push | |
-| `PORC` | `make porcupine` | about 11 minutes | No. One history needs 17 GB of memory. | 2026-12-22: 10 tests passed in 3 min 13 s. |
+| `PORC` | `make porcupine` | about 11 minutes | No. One history needs 17 GB of memory. | 2026-12-23: 10 tests passed in 3 min 12 s. |
 | `TLC`, quick set | `make tlc` | a few minutes | Yes, on each change in `formal/` | 2026-11-14, [formal/checked.tsv](formal/checked.tsv) |
 | `TLC`, long set | `make tlc-long` | about 2.5 hours | On a manual start | 2026-11-14, [formal/checked.tsv](formal/checked.tsv) |
 | `TLC`, `ReconfigThreeIndexes` | `make tlc-soak` | about 8 hours | No | 2026-11-15, [formal/checked.tsv](formal/checked.tsv) |

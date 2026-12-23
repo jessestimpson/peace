@@ -24,8 +24,12 @@
 # depends on the order of pids, and the pids of a node start again at the
 # lowest value after about one million processes.
 #
+# A run is unreliable if the real clock decided a part of the schedule. The
+# sweep discards an unreliable run without a violated invariant if a second
+# run of the seed passes.
+#
 # DIR/failures.jsonl has one JSON object for each failure. DIR/summary.json
-# has the numbers of runs and failures. The exit status is:
+# has the numbers of runs, failures and discarded runs. The exit status is:
 #
 #   0  no run failed
 #   1  at least one run failed
@@ -57,7 +61,7 @@ if [ "$1" = "--worker" ]; then
             echo "$first" >>"$SWEEP_DIR/broken"
             break
         fi
-        grep '^FAILED' "$SWEEP_DIR/log-$first" || rm "$SWEEP_DIR/log-$first"
+        grep -E '^(FAILED|DISCARDED) ' "$SWEEP_DIR/log-$first" || rm "$SWEEP_DIR/log-$first"
         index=$((index + SWEEP_JOBS))
     done
     exit 0
@@ -117,11 +121,13 @@ wait
 find "$dir" -name 'failures-*.jsonl' -exec cat {} + >"$dir/failures.jsonl"
 runs=$(find "$dir" -name 'runs-*' -exec awk '{ n += $1 } END { print n + 0 }' {} + | awk '{ n += $1 } END { print n + 0 }')
 failures=$(wc -l <"$dir/failures.jsonl" | tr -d ' ')
+# The logs of the nodes without a failure or a discarded run are deleted.
+discarded=$(find "$dir" -maxdepth 1 -name 'log-*' -exec cat {} + | grep -c '^DISCARDED ' || true)
 broken=false
 [ ! -e "$dir/broken" ] || broken=true
 [ "$runs" -gt 0 ] || broken=true
-printf '{"first":%d,"runs":%d,"failures":%d,"broken":%s}\n' \
-    "$first" "$runs" "$failures" "$broken" >"$dir/summary.json"
-echo "$runs runs, $failures failures, $(($(date +%s) - start)) s. Results in $dir."
+printf '{"first":%d,"runs":%d,"failures":%d,"discarded":%d,"broken":%s}\n' \
+    "$first" "$runs" "$failures" "$discarded" "$broken" >"$dir/summary.json"
+echo "$runs runs, $failures failures, $discarded discarded, $(($(date +%s) - start)) s. Results in $dir."
 [ "$broken" = false ] || exit 2
 [ "$failures" -eq 0 ] || exit 1

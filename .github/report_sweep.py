@@ -44,8 +44,8 @@ MAX_NEW_ISSUES = 10
 
 
 def read_results(results, shards):
-    """Returns the failures, the number of runs and the incomplete shards."""
-    failures, runs, incomplete = [], 0, []
+    """Returns the failures, the numbers of runs and of discarded runs, and the incomplete shards."""
+    failures, runs, discarded, incomplete = [], 0, 0, []
     for shard in range(shards):
         directory = results / f"sweep-{shard}"
         try:
@@ -55,10 +55,11 @@ def read_results(results, shards):
             incomplete.append(shard)
             continue
         runs += summary["runs"]
+        discarded += summary["discarded"]
         failures += [json.loads(line) for line in lines]
         if summary["broken"]:
             incomplete.append(shard)
-    return failures, runs, incomplete
+    return failures, runs, discarded, incomplete
 
 
 def fenced(text):
@@ -172,8 +173,8 @@ def main():
     found = re.search(r'eta\.git",\s*\{ref, "([0-9a-f]+)"', config)
     args.eta = found.group(1) if found else "see rebar.config"
 
-    failures, runs, incomplete = read_results(args.results, args.shards)
-    print(f"{runs} runs, {len(failures)} failures, incomplete shards: {incomplete or 'none'}")
+    failures, runs, discarded, incomplete = read_results(args.results, args.shards)
+    print(f"{runs} runs, {len(failures)} failures, {discarded} discarded, incomplete shards: {incomplete or 'none'}")
     found = reports(failures, incomplete, args)
     if args.dry_run:
         for title, label, body in found:
