@@ -361,10 +361,16 @@ amnesia_is_caught_test_() ->
 %% server has a new incarnation and asks the cluster to replace the member
 %% that it was. The runs also deliver replace requests of incarnations that
 %% no longer run.
+%%
+%% In seed 375457, three of five founders lose their disk while the client
+%% repeats the formation, and the other two do not answer. An earlier
+%% version of `peace_dst_client:form/4' then formed a second cluster, which
+%% violated `agreement'. The seed depends on the schedule. After a change
+%% of the schedule, the seed can be a run without that sequence.
 storage_loss_test_() ->
     {timeout, ?TIMEOUT, fun() ->
         ok = peace_dst:reset_stats(),
-        sweep(lists:seq(1, 40), fun(Seed) -> opts(Seed, #{servers => 5, storage_loss => true}) end),
+        sweep(lists:seq(1, 40) ++ [375457], fun(Seed) -> opts(Seed, #{servers => 5, storage_loss => true}) end),
         sweep(lists:seq(1, 20), fun(Seed) ->
             opts(Seed, #{servers => 5, storage_loss => true, quorum => {grid, grid()}})
         end),

@@ -405,6 +405,12 @@ Limitations of member identity:
   state.
 - Every call of `form_cluster` for one cluster must give the same machine
   state. peace does not compare the states of different servers.
+- Every call of `form_cluster` with `members` for one cluster must give the
+  same members. The function does not detect that a server which it did not
+  reach holds another configuration. If the caller forms a cluster again
+  with the new incarnations of servers that lost their stored state, the
+  two clusters can decide different values at the same index. Use
+  `replace_member` to replace such a server.
 - A passive member does not count towards a quorum. A configuration needs
   its quorums among the other members.
 - A server calls its gate when it handles an event and when it sends a

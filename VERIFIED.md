@@ -302,6 +302,10 @@ leader that does not step down.
 - **A replacement that an operator requests.** `peace:replace_member/2`
   makes the replacement without a challenge. `Replace.tla` does not
   contain it.
+- **A second formation with other members.** `peace:form_cluster/3` with
+  the option `members` does not detect that a server which it did not reach
+  holds another configuration. Two clusters can then decide different
+  values at the same index. No check covers the function in this case.
 - **A data directory restored from a backup.** The directory keeps its
   incarnation and has lost the promises made after the backup.
 - **Sessions after eviction.** A copy of the first value of an evicted
