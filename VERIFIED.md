@@ -17,8 +17,7 @@ It follows the [verified_md](https://github.com/jessestimpson/verified_md) conve
    false there. An entry with the method `TLC` for three acceptors does
    not state anything about seven acceptors.
 3. A property that is not in this file is not verified. The property can
-   be true or false. "Not verified" lists the properties that a reader is
-   most likely to assume.
+   be true or false. "Not verified" lists only the most important gaps.
 4. Each entry has an identifier, such as `C1`. The identifier does not
    change when the file is edited.
 5. "Reproduction" gives the date of the last recorded run of each check
@@ -29,18 +28,28 @@ It follows the [verified_md](https://github.com/jessestimpson/verified_md) conve
 
 Each entry names the methods that support it.
 
-| Method | Check | What a pass shows | What a pass does not show |
-|---|---|---|---|
-| `TLC` | TLC visits every reachable state of a TLA+ model. | The property holds in every reachable state of the model, for the constants of the config. | Anything about other constants, or about the code. |
-| `IND` | Apalache checks an inductive invariant of the protocol model: `Init => IndInv`, `IndInv /\ Next => IndInv'`, and `IndInv => ` the property. | The property holds in every reachable state of every behaviour of the model, of any length, for the constants of the check. | Anything about other constants, or about the code. Quorum intersection is assumed of the constants. |
-| `TRACE` | TLC checks that a simulated run of the code is a behaviour of `FlexiblePaxos.tla`, and that the promise and the accepted entries of each server equal the state of the model after each step. | In that run, the code took only steps that the model permits. | Anything about a run that was not checked, or about a feature that the model does not contain. |
-| `SIM` | The real `peace_server` processes run under [eta](https://github.com/jessestimpson/eta) with a seeded scheduler, a virtual clock, message loss and delay, kills, restarts and a simulated disk. The harness checks invariants after every step. | The invariant held at every step of every run. | Anything about a schedule that no seed produced. |
-| `PORC` | [Porcupine](https://github.com/anishathalye/porcupine) checks the client history of a simulated run for linearizability. | The history is linearizable. Porcupine reads only what the clients observed. | Anything about a history that was not checked. |
-| `JEPSEN` | A [Jepsen](https://github.com/jepsen-io/jepsen) test runs a key-value store on five Docker nodes with real files and real distribution. Knossos checks the history of each key. `jepsen/recheck.sh` checks the same histories with Porcupine. | The history of each key is linearizable. | See "Limitations". |
-| `UNIT` | EUnit tests in [test/](test/). | The named case behaves as stated. | Anything about other cases. |
+| Method | Kind | Check | What a pass shows | What a pass does not show |
+|---|---|---|---|---|
+| `TLC` | Exhaustive | TLC visits every reachable state of a TLA+ model. | The property holds in every reachable state of the model, for the constants of the config. | Anything about other constants, or about the code. |
+| `IND` | Proof | Apalache checks an inductive invariant of the protocol model: `Init => IndInv`, `IndInv /\ Next => IndInv'`, and `IndInv => ` the property. | The property holds in every reachable state of every behaviour of the model, of any length, for the constants of the check. | Anything about other constants, or about the code. Quorum intersection is assumed of the constants. |
+| `TRACE` | Generated | TLC checks that a simulated run of the code is a behaviour of `FlexiblePaxos.tla`, and that the promise and the accepted entries of each server equal the state of the model after each step. | In that run, the code took only steps that the model permits. | Anything about a run that was not checked, or about a feature that the model does not contain. |
+| `SIM` | Generated | The real `peace_server` processes run under [eta](https://github.com/jessestimpson/eta) with a seeded scheduler, a virtual clock, message loss and delay, kills, restarts and a simulated disk. The harness checks invariants after every step. | The invariant held at every step of every run. | Anything about a schedule that no seed produced. |
+| `PORC` | Generated | [Porcupine](https://github.com/anishathalye/porcupine) checks the client history of a simulated run for linearizability. | The history is linearizable. Porcupine reads only what the clients observed. | Anything about a history that was not checked. |
+| `JEPSEN` | Generated | A [Jepsen](https://github.com/jepsen-io/jepsen) test runs a key-value store on five Docker nodes with real files and real distribution. Knossos checks the history of each key. `jepsen/recheck.sh` checks the same histories with Porcupine. | The history of each key is linearizable. | See "Limitations". |
+| `EXH` | Exhaustive | An EUnit test in [test/](test/) runs the code with every input within a bound. | The property holds for every input within the bound. | Anything about an input outside the bound. |
+| `GEN` | Generated | An EUnit test in [test/](test/) runs the code with inputs that a seeded generator produces. | The property holds for every input that the seeds of the test produce. | Anything about an input that no seed produced. |
 
-`TLC` and `IND` are exhaustive within their bounds. `TRACE`, `SIM`, `PORC`,
-`JEPSEN` and `UNIT` are tests: each one checks a finite set of runs.
+The column "Kind" uses the terms of the
+[verified_md](https://github.com/jessestimpson/verified_md) convention:
+
+- A proof covers every case that its statement names. The statement of
+  `IND` names the constants of each check.
+- An exhaustive check covers every case within its bound.
+- A generated check covers only the cases that its generator produced.
+
+The other tests in [test/](test/) are example-based: each one runs cases
+that a person selected. An example-based test supports no entry in this
+file.
 
 ## Assumptions
 
@@ -83,9 +92,9 @@ Software that peace runs on:
 
 | Dependency | Version | Used for | Behaviour assumed | Treatment in each method |
 |---|---|---|---|---|
-| Erlang/OTP: the emulator, `kernel` and `stdlib` | 28.3 in GitHub Actions, 28 in the Jepsen test | Processes, distribution, files, timers and the monotonic clock | A message between two processes is not altered. `file:sync/1` and `file:datasync/1` return after the data is on the disk. This does not hold on macOS: see `A1`. The monotonic clock does not go backwards. | `UNIT`, `JEPSEN`: included. `SIM`, `TRACE`, `PORC`: eta replaces the scheduler, the clock, the network and the disk. `TLC`, `IND`: not in the models. |
-| dets, in `stdlib` | The same | The `peace_storage_dets` backend | A dets file holds the objects that were written before the last sync. | `UNIT`: included. `SIM`: replaced by `eta_dets`. `JEPSEN`: not used. |
-| The operating system and the disk | Not fixed | Storage of the write-ahead log and the dets files | Data that was synced is read back unchanged after a restart. This is assumption `A1`. | `UNIT`: included, with injected faults in the write-ahead log tests. `SIM`: replaced by the simulated disk of eta. `JEPSEN`: included, on one shared disk. |
+| Erlang/OTP: the emulator, `kernel` and `stdlib` | 28.3 in GitHub Actions, 28 in the Jepsen test | Processes, distribution, files, timers and the monotonic clock | A message between two processes is not altered. `file:sync/1` and `file:datasync/1` return after the data is on the disk. This does not hold on macOS: see `A1`. The monotonic clock does not go backwards. | `EXH`, `GEN`, `JEPSEN`: included. `SIM`, `TRACE`, `PORC`: eta replaces the scheduler, the clock, the network and the disk. `TLC`, `IND`: not in the models. |
+| dets, in `stdlib` | The same | The `peace_storage_dets` backend | A dets file holds the objects that were written before the last sync. | `GEN`: included. `SIM`: replaced by `eta_dets`. `JEPSEN`: not used. |
+| The operating system and the disk | Not fixed | Storage of the write-ahead log and the dets files | Data that was synced is read back unchanged after a restart. This is assumption `A1`. | `EXH`, `GEN`: included. `EXH` changes the files of the write-ahead log. `SIM`: replaced by the simulated disk of eta. `JEPSEN`: included, on one shared disk. |
 
 peace declares no other dependency. `rebar.config` has an empty `deps`
 list outside the `dst` profile.
@@ -99,7 +108,7 @@ Tools that the checks use:
 | [Apalache](https://apalache-mc.org) | 0.63.0 | `IND` | Apalache reports a counterexample to an implication if one exists for the constants. |
 | [Porcupine](https://github.com/anishathalye/porcupine) | 1.3.1 | `PORC`, and the second check of `JEPSEN` | Porcupine accepts a history only if the history is linearizable with respect to the model that it is given. |
 | [Jepsen](https://github.com/jepsen-io/jepsen), with Knossos | 0.3.9 | `JEPSEN` | Jepsen records the history that the clients observed. Knossos accepts a history only if the history is linearizable. |
-| EUnit | The version in Erlang/OTP | `UNIT`, and the runner of `SIM`, `TRACE` and `PORC` | A test that fails is reported as failed. |
+| EUnit | The version in Erlang/OTP | `EXH`, `GEN`, and the runner of `SIM`, `TRACE` and `PORC` | A test that fails is reported as failed. |
 
 A fault in a tool can make a check pass when the property does not hold.
 "Evidence that the checks can fail" shows that each tool rejects at least
@@ -148,9 +157,7 @@ Bounds of the protocol model:
 | `K4` | The machine of a server has applied exactly the decided values up to the commit index of the server, in order (`applied_matches_decided`). This includes a server that received a snapshot. | `SIM` | The same. |
 | `K5` | When a client receives `{ok, Index}`, the value of that client is decided at that index (`acknowledged_is_decided`). | `SIM` | The same. |
 | `K6` | At the end of a run in which the faults stop, every server has applied the same indexes and has the same machine state, and at least one value was acknowledged. | `SIM` | Runs with `converge` on. |
-| `K7` | A leader that learns a value at an index where the leader has not proposed steps down. | `UNIT` | `deposed_leader_steps_down_on_unproposed_index_test`, a replay of the counterexample of TLC. |
-| `K8` | A new leader applies the decided entries that the promises report when it is elected, also if it has no index left to decide. | `UNIT`, `SIM` | `new_leader_applies_reported_decisions_test`. `SIM`: `K6`, in the runs with `converge` on. |
-| `K9` | After a membership change, the new members elect a leader without the old members, also if the vote of a new member that has applied no configuration is needed. That member then catches up from the new leader. | `UNIT` | `server_that_may_not_campaign_forgets_its_leader_test`: a change from 3 members to 2 other members. |
+| `K8` | A new leader applies the decided entries that the promises report when it is elected, also if it has no index left to decide. | `SIM` | `K6`, in the runs with `converge` on. |
 
 ### Durability
 
@@ -158,9 +165,9 @@ Bounds of the protocol model:
 |---|---|---|---|
 | `D1` | A server has sent a storage write for every change to its promise, its accepted entries and its snapshot index (`storage_matches_memory`). | `SIM` | Every run with the dets backend or the write-ahead log backend. |
 | `D2` | `K2` to `K5` hold when a killed node loses the file data and the directory operations that the node did not sync. | `SIM` | The write-ahead log workload, on the simulated disk of eta. |
-| `D3` | A server whose storage write fails stops, sends no message that depends on the write, and is not restarted. | `UNIT` | |
-| `D4` | The write-ahead log handles a failed sync, a short write, a full disk, a torn write, a damaged record, a damaged header, a damaged checkpoint and a failed checkpoint as [README.md](README.md), "Storage", states. | `UNIT` | Injected faults on real files. |
-| `D5` | Both durable backends recover the stored state after a close and after a kill. | `UNIT` | Real files. |
+| `D4` | An open of the write-ahead log after a torn write of the last record recovers the data before that record, and removes the rest of the record from the file. | `EXH` | One log with two records. The second record is cut at every length (`torn_write_test`). |
+| `D5` | Both durable backends recover the stored state after the process that opened the store closes it or is killed. | `GEN` | Real files. 20 seeds for each backend. Each seed gives 6 rounds of 1 to 8 random batches (`peace_storage_check`). |
+| `D6` | An open of the write-ahead log returns an error if one byte of a record that a valid record follows, or one byte of a checkpoint, has changed. | `EXH` | Each byte in turn, with one changed value for each byte: the first record of one log with two records (`damaged_record_test`), and two checkpoints (`damaged_checkpoint_test`, `damaged_stream_checkpoint_test`). |
 
 ### Linearizability
 
@@ -177,7 +184,6 @@ Bounds of the protocol model:
 |---|---|---|---|
 | `S1` | No machine applies a value of a session twice, regardless of how many indexes hold the value because of client retries (`applied_once`). | `SIM` | Every run. Clients retry with sessions in every workload. In the lost reply workload (`lost_reply_test_`), the network drops one reply in each of 20 runs, and each run has exactly 1 retry. |
 | `S2` | Every machine applies the values of one session process in the order in which the client submitted them, with no value left out (`session_order`). | `SIM` | The three workloads with session processes: faults, faults with `max_pending` of 2, and churn. |
-| `S3` | The session rules handle values decided out of order, and copies inside and outside the reply window. | `UNIT` | |
 
 `S1` does not hold for a session that the cluster evicted. See "Not
 verified".
@@ -186,15 +192,15 @@ verified".
 
 | Id | Property | Method | Bound |
 |---|---|---|---|
-| `R1` | A read that a leader answers under a lease is linearizable when clock rates are within assumption `A5`. | `SIM`, `PORC`, `UNIT` | `SIM` and `PORC`: two of three servers with clocks 6 per cent fast, 30 runs in `PORC`. `UNIT`: follower clocks 10 per cent fast. |
-| `R2` | The checks detect a read lease that is not safe. | `SIM`, `UNIT` | `SIM`: clocks that differ in rate by a factor of ten produce a violation. `UNIT`: follower clocks 25 per cent fast produce a stale read. |
+| `R1` | A read that a leader answers under a lease is linearizable when clock rates are within assumption `A5`. | `SIM`, `PORC` | Two of three servers with clocks 6 per cent fast. 30 runs in `PORC`. |
+| `R2` | The checks detect a read lease that is not safe. | `SIM` | Clocks that differ in rate by a factor of ten produce a violation. |
 | `R3` | A read lease on real nodes with a clock rate spread of 8 per cent and wall clock skew is linearizable. | `JEPSEN` | 2 runs of 300 seconds. The clock rate is changed inside peace and not in the emulator. |
 
 ### Quorum systems
 
 | Id | Property | Method | Bound |
 |---|---|---|---|
-| `Q1` | `peace_quorum:validate/2` accepts a counting quorum system if and only if `Q1 + Q2 > N`. | `UNIT` | Every `Q1` and `Q2` for 1 to 7 members (`exhaustive_matches_arithmetic_test`). |
+| `Q1` | `peace_quorum:validate/2` accepts a counting quorum system if and only if `Q1 + Q2 > N`. | `EXH` | Every `Q1` and `Q2` from 1 to `N`, for `N` from 1 to 7 members (`exhaustive_matches_arithmetic_test`). |
 | `Q2` | Quorums that do not intersect violate `C1`. Quorum intersection is therefore necessary. | `TLC`, `IND`, `SIM`, `TRACE`, `PORC` | Each method rejects the planted bug. |
 | `Q3` | A custom quorum module (`{module, Mod, Arg}`) with weights gives linearizable histories. | `JEPSEN` | 2 runs of 180 seconds, and the runs with `quorums` faults. |
 
@@ -221,7 +227,6 @@ model is one incarnation of a server.
 | `I2` | An acceptor that a joint entry adds ran at some time after the epoch that introduced the entry started (`ReplacementIsLive`). A delayed request of an incarnation that no longer runs replaces no member. | `TLC`, `SIM` | `TLC`: the bound of `I1`. `SIM`: `replacement_is_live`, in every run. The storage loss workload delivers such requests. |
 | `I3` | An acceptor that loses its state and keeps its identity violates `LearnedAgree`. The incarnation is therefore necessary. | `TLC`, `SIM`, `TRACE` | Mutation `ReplaceSameIdentity` and the planted bug. |
 | `I4` | `K2` to `K5` hold when every restart of a server loses the disk of the server, and the server asks to replace the member that it was. | `SIM` | The storage loss workload. In 80 runs the storage backend supplies the incarnation. |
-| `I5` | A server drops a message for another incarnation. A server does not start on stored state without an identity. A replacement keeps the row of the member in a grid. | `UNIT` | |
 
 ### Extension points of member identity
 
@@ -238,7 +243,6 @@ model is one incarnation of a server.
 |---|---|---|---|
 | `V1` | `K2` to `K5` hold while servers are killed and started again with a later or an earlier range of message versions, one server at a time. | `SIM` | 500 runs. The message versions exist only in a test build. |
 | `V2` | After an upgrade with no other fault, every server holds every decided value. | `SIM` | 200 of the 500 runs. |
-| `V3` | A server drops a message of a version outside its range and a message without a version. A server does not start on stored data of a later format. | `UNIT` | |
 
 ### Snapshots and overload
 
@@ -246,14 +250,11 @@ model is one incarnation of a server.
 |---|---|---|---|
 | `N1` | `K2` to `K5` hold when servers take a snapshot every five indexes, and send and store a snapshot in chunks of 256 bytes. | `SIM` | Every run. |
 | `N2` | A candidate that leads while behind a snapshot violates `C1`. | `TLC`, `SIM`, `TRACE` | Mutation `FPaxosNoSnapshotGuard` and the planted bug. |
-| `N3` | The transfer of a snapshot handles a lost request, a repeated chunk, a damaged chunk and a transfer that replaces another transfer. | `UNIT` | |
 | `N4` | `K2` to `K5`, `S1` and `S2` hold when a server refuses client requests because of `max_mailbox` or `max_pending`. | `SIM` | `max_mailbox` of 1 and 2, `max_pending` of 2. |
-| `N5` | A server with a mailbox limit keeps the oldest requests in order and refuses the newest. | `UNIT` | |
 | `N6` | `K2` to `K5` and `D1` hold when a snapshot waits for the snapshot that the storage process stores, and a later snapshot replaces the snapshot that waits. | `SIM` | The slow snapshot storage workload: 100 runs, in which the simulated disk takes 2 ms to store each chunk of a snapshot. The test requires at least one wait and one replacement. |
 | `N7` | `K2` to `K5` and `D1` hold when a server encodes a snapshot one chunk at a time while it handles other events, stores a received snapshot from the bytes that it received, and decodes its stored snapshot one chunk at a time at a restart. | `SIM` | Every run stores snapshots in chunks. The write-ahead log workload also reads them in chunks. `wal_backend_test_` requires at least one snapshot that was encoded, more than two chunks for each such snapshot on average, and at least one snapshot stored from received bytes. |
-| `N8` | A sender offers the encoding of a received snapshot to a receiver, keeps it while a receiver reads it, and discards it when the snapshot is stored and no receiver reads it. The sender refuses an encoding below its snapshot index. | `UNIT` | `peace_transfer_tests`. |
-| `N9` | The write-ahead log keeps the writes that are made between the chunks of a snapshot. A snapshot that stops after any chunk, or that is completed with another CRC, leaves the previous checkpoint. A failed operation during a snapshot, a change of any byte of a checkpoint, and a record length larger than the rest of the checkpoint are errors. | `UNIT` | `peace_storage_wal_tests`: `stream_checkpoint_test`, `incomplete_stream_test`, `failed_stream_test`, `damaged_stream_checkpoint_test`, `oversized_record_length_test`. |
-| `N10` | `peace_snapshot` returns the snapshot that it encoded, for a map, for another term and for a machine with part callbacks. It refuses every truncated encoding of a small snapshot, and an encoding followed by further bytes. | `UNIT` | `peace_snapshot_tests`: 7 states with chunks of 5, 100, 4096 and 16777216 bytes. |
+| `N9` | A snapshot that stops after any chunk, or that is completed with another CRC, leaves the previous checkpoint of the write-ahead log. | `EXH` | One snapshot, stopped after each number of chunks from 0 to all. One other value of the CRC for each number of chunks (`incomplete_stream_test`). |
+| `N10` | `peace_snapshot` refuses a truncated encoding of a snapshot. | `EXH` | One small snapshot, cut at every length (`damaged_test`). |
 
 ## Simulation workloads
 
@@ -277,6 +278,8 @@ changes that must make it fail.
 | `TRACE` | Planted bugs | 4 |
 | `PORC` | Planted bugs | 3 |
 | `JEPSEN` | Nodes that answer reads from local state (`--stale-reads`) | 1 |
+| `EXH` | Mutations of the source, one for each test that an entry names ([test/mutations.sh](test/mutations.sh)) | 7 |
+| `GEN` | Mutations of the source, one for each backend ([test/mutations.sh](test/mutations.sh)) | 2 |
 
 `TRACE` rejects 30 of 30 runs with quorums that do not intersect, 25 of 30
 runs with a server that keeps its incarnation after it loses its disk, 15
@@ -285,48 +288,30 @@ leader that does not step down.
 
 ## Not verified
 
-- **Liveness.** No model has a liveness property. `K6` and `K9` are the
-  only entries about progress, and they are tests.
-- **A proof for every cluster size.** `IND` fixes the number of acceptors,
-  epochs and indexes for each check. There is no TLAPS proof.
-- **An inductive invariant for membership change.** `Reconfig.tla` and
-  `Replace.tla` are checked with `TLC` only, with 1 change, 2 epochs and
-  1 value.
-- **Models of these features.** No TLA+ model contains read leases,
-  sessions, the state machine, client replies, the formation of a cluster,
-  election timing, pre-vote, quorum-loss step-down, gates or passive
-  servers. `SIM`, `PORC` and `UNIT` cover them.
-- **Membership change combined with the commit index and snapshots, in a
-  model.** `SIM` tests the combination.
-- **Trace validation of membership change.** `TRACE` covers only
-  `FlexiblePaxos.tla`.
-- **A replacement that an operator requests.** `peace:replace_member/2`
-  makes the replacement without a challenge. `Replace.tla` does not
-  contain it.
+This section lists only the most important gaps. A property that is not in
+this file is also not verified.
+
 - **A second formation with other members.** `peace:form_cluster/3` with
   the option `members` does not detect that a server which it did not reach
   holds another configuration. Two clusters can then decide different
   values at the same index. No check covers the function in this case.
-- **A data directory restored from a backup.** The directory keeps its
-  incarnation and has lost the promises made after the backup.
+- **A replacement that an operator requests.** `peace:replace_member/2`
+  makes the replacement without a challenge. `Replace.tla` does not
+  contain it.
 - **Sessions after eviction.** A copy of the first value of an evicted
   session that is decided later is applied again.
-- **Read leases outside assumption `A5`.** The Jepsen test has no run that
-  shows a violation when clock rates exceed the assumption.
-- **A clock that jumps or changes rate while a node runs**, in the Jepsen
-  test.
-- **Storage operations that fail, in the simulation.** `UNIT` covers them.
-- **Real dets in the simulation.** The simulation uses the replacement for
-  dets in eta. `UNIT` covers real dets.
-- **The extension points and the upgrade procedure in the Jepsen test.**
-- **Files that are corrupted on real nodes.** The Jepsen test does not
-  corrupt files.
+- **Storage operations that fail.** Only example-based tests cover a failed
+  write, a failed sync and a full disk. The simulation has no storage
+  operation that fails.
+- **Liveness.** No model has a liveness property. `K6` is the only entry
+  about progress, and it is a generated check.
+- **A proof for every cluster size.** `IND` fixes the number of acceptors,
+  epochs and indexes for each check. No proof covers membership change.
+- **Models of features outside the protocol.** No TLA+ model contains read
+  leases, sessions, the state machine, the formation of a cluster, gates or
+  passive servers. `SIM` and `PORC` cover them in the code.
 - **Nodes on separate machines.** The Jepsen test runs all containers on
   one machine.
-- **Performance.** [bench/README.md](bench/README.md) holds measurements,
-  not verified bounds.
-- **Revision B, revision C, and chapters 6 and 7 of the thesis.** peace
-  does not implement them.
 
 ## Limitations
 
@@ -354,7 +339,8 @@ leader that does not step down.
 
 | Method | Command | Time | Runs in GitHub Actions | Last recorded run |
 |---|---|---|---|---|
-| `UNIT` | `make test` | seconds | Yes, on each push | |
+| `EXH`, `GEN` | `make test` | seconds | Yes, on each push | |
+| `EXH`, `GEN`, mutations | `make mutations` | about 20 seconds | Yes, on each push | |
 | `SIM` | `make dst` | about 7 minutes | Yes, on each push | |
 | `TRACE` | `make trace` | about 2 minutes | Yes, on each push | |
 | `PORC` | `make porcupine` | about 11 minutes | No. One history needs 17 GB of memory. | 2026-12-23: 10 tests passed in 3 min 12 s. |
@@ -377,6 +363,10 @@ code. `TRACE` checks the code against the model on each push.
    same commit.
 2. A change that makes an entry false removes the entry or narrows its
    bound in the same commit.
-3. An entry is added only when a check that can fail supports it.
+3. An entry is added only when a check that can fail supports it. An
+   example-based test supports no entry. See "Methods".
 4. A run of a check that GitHub Actions does not run on each push updates
    the "Last recorded run" column in "Reproduction".
+
+These identifiers belong to removed entries and are not used again: `K7`,
+`K9`, `D3`, `S3`, `I5`, `V3`, `N3`, `N5`, `N8`.

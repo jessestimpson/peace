@@ -1,4 +1,4 @@
-.PHONY: all compile dialyzer test dst dst-serial trace porcupine jepsen tlc tlc-long tlc-soak ind check bench
+.PHONY: all compile dialyzer test mutations dst dst-serial trace porcupine jepsen tlc tlc-long tlc-soak ind check bench
 
 all: compile
 
@@ -10,6 +10,11 @@ compile:
 test:
 	rebar3 eunit
 	rebar3 as bench eunit
+
+# Shows that the unit tests that an entry of VERIFIED.md names can fail. See
+# test/mutations.sh.
+mutations:
+	test/mutations.sh
 
 # Deterministic simulation with eta. See dst/peace_dst.erl.
 #

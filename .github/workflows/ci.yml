@@ -34,6 +34,10 @@ jobs:
       - name: Unit tests
         run: make test
 
+      # The unit tests that VERIFIED.md names must reject each mutation.
+      - name: Mutations
+        run: make mutations
+
   dialyzer:
     name: Dialyzer
     runs-on: ubuntu-latest
