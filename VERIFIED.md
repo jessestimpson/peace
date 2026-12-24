@@ -150,6 +150,7 @@ Bounds of the protocol model:
 | `K6` | At the end of a run in which the faults stop, every server has applied the same indexes and has the same machine state, and at least one value was acknowledged. | `SIM` | Runs with `converge` on. |
 | `K7` | A leader that learns a value at an index where the leader has not proposed steps down. | `UNIT` | `deposed_leader_steps_down_on_unproposed_index_test`, a replay of the counterexample of TLC. |
 | `K8` | A new leader applies the decided entries that the promises report when it is elected, also if it has no index left to decide. | `UNIT`, `SIM` | `new_leader_applies_reported_decisions_test`. `SIM`: `K6`, in the runs with `converge` on. |
+| `K9` | After a membership change, the new members elect a leader without the old members, also if the vote of a new member that has applied no configuration is needed. That member then catches up from the new leader. | `UNIT` | `server_that_may_not_campaign_forgets_its_leader_test`: a change from 3 members to 2 other members. |
 
 ### Durability
 
@@ -284,8 +285,8 @@ leader that does not step down.
 
 ## Not verified
 
-- **Liveness.** No model has a liveness property. `K6` is the only entry
-  about progress, and it is a test.
+- **Liveness.** No model has a liveness property. `K6` and `K9` are the
+  only entries about progress, and they are tests.
 - **A proof for every cluster size.** `IND` fixes the number of acceptors,
   epochs and indexes for each check. There is no TLAPS proof.
 - **An inductive invariant for membership change.** `Reconfig.tla` and
