@@ -869,6 +869,20 @@ The tests in [test/](test/) cover:
   server before and after its activation, a server whose gate closes and
   opens, and a gate that closes during a pre-vote
 
+Most of the unit tests are example-based: each one runs cases that a person
+selected. [VERIFIED.md](VERIFIED.md) names only the unit tests of two other
+kinds:
+
+- a test that runs every input within a bound, such as every torn write of
+  one record
+- a test that runs inputs from a seeded generator, such as random batches
+  for a storage backend
+
+`make mutations` shows that each of these tests can fail.
+[test/mutations.sh](test/mutations.sh) changes one place of the source in a
+copy of the repository, and the test must fail with the change. The script
+has 9 mutations.
+
 ### Test-only configuration
 
 The configuration keys that plant bugs, and the hook that trace validation
@@ -883,7 +897,7 @@ GitHub Actions runs three workflows, with Erlang/OTP 28.3 on
 
 | Workflow | Job | Command | Runs on |
 |---|---|---|---|
-| [CI](.github/workflows/ci.yml) | Unit tests | `make compile`, `make test` | Each push to `main` and each pull request |
+| [CI](.github/workflows/ci.yml) | Unit tests | `make compile`, `make test`, `make mutations` | Each push to `main` and each pull request |
 | CI | Dialyzer | `make dialyzer` | Each push to `main` and each pull request |
 | CI | Deterministic simulation | `dst/run.sh -j N`, with N the number of processors of the runner | Each push to `main` and each pull request |
 | CI | Trace validation | `dst/run.sh -t -j N` | Each push to `main` and each pull request |
@@ -942,6 +956,7 @@ The levels that GitHub Actions does not run are:
 
 ```
 make test       # unit tests
+make mutations  # shows that the unit tests that VERIFIED.md names can fail, about 20 seconds
 make bench      # benchmarks on separate Erlang nodes, about 20 minutes
 make dst        # deterministic simulation, about 7 minutes on a machine with 10 processors
 make dst-serial # the same tests one after another in one Erlang node
