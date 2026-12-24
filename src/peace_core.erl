@@ -812,12 +812,19 @@ check_quorum(Core0 = #core{id = Id, heard = Heard}) ->
 
 %% The pre-vote is not in the TLA+ model. The model lets any server campaign
 %% at any time.
+%%
+%% The second clause: this server has timed out, so it has no leader.
+%% `leader' is cleared although this server does not campaign. Otherwise
+%% this server would refuse the prevote of every other server. If the vote
+%% of this server is needed for a quorum, the cluster would then never
+%% elect a leader.
 prevote(Core) ->
     case may_campaign(Core) of
         true ->
             start_prevote(Core);
         false ->
-            {Core, [{timer, election, reset}] ++ peace_core_membership:rejoin(Core)}
+            Effects = [{timer, election, reset}] ++ peace_core_membership:rejoin(Core),
+            {Core#core{leader = undefined}, Effects}
     end.
 
 %% A server that alone is a phase-one quorum has no peer to ask.

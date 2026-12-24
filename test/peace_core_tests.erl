@@ -598,6 +598,37 @@ change_members_to_a_disjoint_set_test() ->
     ?assertEqual(candidate, role(b, S5)),
     ?assertEqual([leader, {2, d}, {2, d}], [role(d, S5), promised(e, S5), promised(f, S5)]).
 
+%% The change moves the cluster from [a, b, c] to [d, e]. e accepts the
+%% entries of the change and does not receive the value that was decided
+%% before e joined. e has therefore applied no configuration and may not
+%% campaign. a completes its own removal and stops leading. The steps are:
+%%   1. The election timer of d fires. e has not yet missed a, so e refuses
+%%      d.
+%%   2. The election timer of e fires. e does not campaign.
+%%   3. The election timer of d fires again. e has missed a, so e does not
+%%      refuse d. d becomes leader, and e catches up from d.
+%% If e does not forget a at step 2, no server of the cluster can become
+%% leader.
+server_that_may_not_campaign_forgets_its_leader_test() ->
+    S0 = run(ev(a, force_election, join([d, e], new([a, b, c], majority)))),
+    S1 = run(ev(a, {value, c1, {put, k, 1}}, S0)),
+    S2 = run_without_learned(e, ev(a, {reconfigure, r1, {[d, e], majority}}, S1)),
+    ?assertEqual({ok, ok, a}, proplists:get_value(r1, replies(S2))),
+    ?assertEqual(follower, role(a, S2)),
+    ?assertEqual({final, {[d, e], majority}}, peace_core:config(core(d, S2))),
+    ?assertEqual(0, commit(e, S2)),
+    ?assertEqual(a, peace_core:leader(core(e, S2))),
+    Old = [{X, Y} || X <- [a, b, c], Y <- [d, e]] ++ [{Y, X} || X <- [a, b, c], Y <- [d, e]],
+    S3 = run(ev(d, election_timeout, block(Old, S2))),
+    ?assertEqual(follower, role(d, S3)),
+    S4 = run(ev(e, election_timeout, S3)),
+    ?assertEqual([follower, follower], [role(I, S4) || I <- [d, e]]),
+    S5 = run(ev(d, election_timeout, S4)),
+    ?assertEqual(leader, role(d, S5)),
+    S6 = run(ev(d, heartbeat_timeout, run(ev(d, heartbeat_timeout, S5)))),
+    ?assertEqual(commit(d, S6), commit(e, S6)),
+    ?assertEqual(#{k => 1}, kv(e, S6)).
+
 %% While the old configuration and the new configuration are both in force,
 %% a value is decided only with a quorum of each configuration. The leader
 %% refuses a second change during that time.
@@ -1190,6 +1221,15 @@ run(S = #{net := Net}) ->
     case queue:out(Net) of
         {empty, _} -> S;
         {{value, {From, To, Msg}}, Net1} -> run(ev(To, {msg, From, Msg}, S#{net := Net1}))
+    end.
+
+%% Delivers messages until the queue of messages is empty. Every `learned'
+%% message to `Id' is lost.
+run_without_learned(Id, S = #{net := Net}) ->
+    case queue:out(Net) of
+        {empty, _} -> S;
+        {{value, {_From, To, {learned, _}}}, Net1} when To =:= Id -> run_without_learned(Id, S#{net := Net1});
+        {{value, {From, To, Msg}}, Net1} -> run_without_learned(Id, ev(To, {msg, From, Msg}, S#{net := Net1}))
     end.
 
 %% Checks that the core lists no persist after the first send in the same
