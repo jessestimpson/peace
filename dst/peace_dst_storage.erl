@@ -35,11 +35,6 @@
 %% with `disk' receives the stream if it has that form, and otherwise the
 %% decoded term in one write. A server that opens its storage reads the
 %% snapshot from such a backend one chunk at a time.
-%%
-%% The shipped `peace_storage_dets' runs under the simulation in this way.
-%% The dets calls of `peace_storage_dets' go to `eta_dets'. `eta_dets' keeps
-%% the file but is not dets. The simulation therefore tests how the backend
-%% uses dets, and does not test dets.
 -module(peace_dst_storage).
 
 -behaviour(peace_storage).

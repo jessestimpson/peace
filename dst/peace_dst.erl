@@ -125,15 +125,12 @@
 %%
 %% == Disks and clocks ==
 %%
-%% `disk => dets' runs the shipped `peace_storage_dets' backend behind the
-%% disk of the simulation. See `peace_dst_storage'.
-%%
-%% `disk => wal' runs the shipped `peace_storage_wal' backend in the same
-%% way. A run with `disk => wal' must also set the eta run option
+%% `disk => wal' runs the shipped `peace_storage_wal' backend behind the disk
+%% of the simulation. See `peace_dst_storage'. A run with `disk => wal' must also set the eta run option
 %% `disk => true'. That option starts the simulated disk of eta
 %% (`eta_disk'). When the node of a server is killed, the simulated disk
 %% loses the file data and the directory operations that the server did not
-%% sync. The dets backend runs on `eta_dets', which loses nothing.
+%% sync.
 %%
 %% `disk_errors => P', with `disk => wal', makes each write, sync and rename
 %% of a file fail with the probability P. The failures are those of `error_p'
@@ -272,9 +269,6 @@
 %%   request without a challenge. A request of an incarnation that no
 %%   longer runs then replaces a member. This mode shows that
 %%   `replacement_is_live' can fail.</li>
-%% <li>`lossy_disk' - with `disk => dets', the dets backend runs behind a
-%%   layer that does not write promises. This mode shows that
-%%   `disk_recovers' can fail.</li>
 %% <li>`unsynced_wal' - with `disk => wal', the write-ahead log backend
 %%   never syncs. See `peace_dst_nosync_io'. This mode shows that
 %%   `disk_recovers' can fail when a kill loses unsynced data.</li>
@@ -380,7 +374,7 @@ init(_Seed, Config) ->
     %% `preload => [peace]' does not load them. The harness loads them here.
     %% Loading a module during a run would make a call to the code server,
     %% and the scheduler does not control the code server.
-    [{module, M} = code:ensure_loaded(M) || M <- [peace_dst_client, peace_dst_machine, peace_dst_storage, peace_dst_lossy_disk, peace_dst_nosync_io, peace_dst_ignored_sync_io, peace_dst_trace, peace_dst_history]],
+    [{module, M} = code:ensure_loaded(M) || M <- [peace_dst_client, peace_dst_machine, peace_dst_storage, peace_dst_nosync_io, peace_dst_ignored_sync_io, peace_dst_trace, peace_dst_history]],
     %% The table is an `ordered_set', so that reading the disk of one server
     %% is a range read and not a scan of the whole table.
     Tab = ets:new(peace_dst, [public, ordered_set]),
@@ -1007,8 +1001,7 @@ terminate(S = #{tab := Tab, n := N}) ->
     ok = clear_disk(),
     ok.
 
-%% Returns the directory in which `disk => dets' and `disk => wal' keep
-%% their files. Every run
+%% Returns the directory in which `disk => wal' keeps its files. Every run
 %% uses this one directory, so that the name of the directory is the same in
 %% every run. The harness empties the directory before and after each run.
 %%
@@ -1022,8 +1015,7 @@ disk_dir() ->
     end.
 
 %% This function uses `prim_file' because the file server is a process that
-%% no schedule controls. The dets backend keeps files in the directory. The
-%% write-ahead log backend keeps one directory per server.
+%% no schedule controls. The write-ahead log backend keeps one directory per server.
 clear_disk() ->
     clear_dir(disk_dir()).
 
@@ -1065,7 +1057,7 @@ kill(Pids) ->
 %% Invariants
 %% ---------------------------------------------------------------------------
 
-%% This invariant applies with `disk => dets' and `disk => wal'. A server
+%% This invariant applies with `disk => wal'. A server
 %% that opened its files recovered the state that the server had written. The state that the
 %% server had written is the state that the disk of the simulation holds.
 disk_recovers(Tab) ->
@@ -1573,10 +1565,6 @@ server_config1(I, Id, _Founders, Mode, Tab, Config) ->
     Storage =
         case {maps:get(disk, Config, model), Mode} of
             {model, _} -> maps:merge(#{tab => Tab}, maps:with([chunk_ms], Config));
-            {dets, lossy_disk} ->
-                #{tab => Tab, node => node_name(I), disk => {peace_dst_lossy_disk, #{dir => disk_dir()}}};
-            {dets, _} ->
-                #{tab => Tab, node => node_name(I), disk => {peace_storage_dets, #{dir => disk_dir()}}};
             {wal, unsynced_wal} ->
                 Args = #{dir => disk_dir(), io => peace_dst_nosync_io, checkpoint_sync_bytes => 48},
                 #{tab => Tab, node => node_name(I), disk => {peace_storage_wal, Args}};
@@ -1648,8 +1636,6 @@ server_config1(I, Id, _Founders, Mode, Tab, Config) ->
             Leased#{unsafe_no_config_request => true};
         passive_ignored ->
             Leased;
-        lossy_disk ->
-            Base;
         unsynced_wal ->
             Base;
         ignored_sync_errors ->

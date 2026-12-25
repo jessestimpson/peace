@@ -104,10 +104,5 @@ mutate generator peace_storage_tests:wal_test_ src/peace_storage_wal.erl \
     'meta = maps:get(meta, Batch, Meta),' \
     'meta = Meta,'
 
-# D5. The entry at the index of a snapshot is not removed.
-mutate generator peace_storage_tests:dets_test_ src/peace_storage_dets.erl \
-    "{'=<', '\$1', Index}" \
-    "{'<', '\$1', Index}"
-
 echo "$count mutations, $survived not rejected."
 [ "$survived" -eq 0 ]

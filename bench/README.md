@@ -57,7 +57,7 @@ for the server nodes.
 - A request uses a key chosen uniformly from 1000 keys. A value is 100
   random bytes, unless the table states another size.
 - The clients do not use sessions.
-- The dets backend and the write-ahead log backend store their files in
+- The write-ahead log backend stores its files in
   `_build/bench/data`, on the internal disk.
 - The cluster options are the defaults, unless the table states another
   value. The election timeout is 1000 ms, the heartbeat interval is 200 ms
@@ -76,9 +76,10 @@ Environment:
 
 ## Results
 
-"mem" is `peace_storage_mem`, which stores nothing. "dets" is
-`peace_storage_dets`. "wal" is `peace_storage_wal`, the default backend.
-Both durable backends sync every write that contains a promise, a proposal
+"mem" is `peace_storage_mem`, which stores nothing. "wal" is
+`peace_storage_wal`, the default backend. The files in `results/` also
+contain "dets", a backend that was removed on 2026-12-24.
+The write-ahead log backend syncs every write that contains a promise, a proposal
 or a snapshot. `peace_server` sends one write for each group of events
 that are waiting in its mailbox to its storage process, `peace_writer`.
 The storage process merges the writes that are waiting in its own mailbox
@@ -101,16 +102,6 @@ a put.
 | 5 | mem | 16 | 62,284 | 0.22 | 0.49 | 0.57 | 0.94 |
 | 5 | mem | 64 | 78,295 | 0.79 | 1.26 | 1.46 | 2.64 |
 | 5 | mem | 256 | 91,908 | 2.75 | 3.87 | 4.30 | 5.75 |
-| 3 | dets | 1 | 582 | 1.32 | 3.22 | 7.06 | 132.5 |
-| 3 | dets | 4 | 1,141 | 2.89 | 5.61 | 10.3 | 140.9 |
-| 3 | dets | 16 | 3,563 | 3.74 | 5.03 | 15.1 | 143.3 |
-| 3 | dets | 64 | 6,246 | 7.98 | 10.8 | 130.4 | 148.6 |
-| 3 | dets | 256 | 7,597 | 25.9 | 135.7 | 156.8 | 175.7 |
-| 5 | dets | 1 | 316 | 2.25 | 7.03 | 19.6 | 246.6 |
-| 5 | dets | 4 | 528 | 5.61 | 14.1 | 42.1 | 249.3 |
-| 5 | dets | 16 | 1,547 | 5.89 | 21.7 | 76.0 | 306.3 |
-| 5 | dets | 64 | 3,508 | 14.0 | 18.4 | 256.6 | 264.5 |
-| 5 | dets | 256 | 4,141 | 47.4 | 272.6 | 294.3 | 305.5 |
 | 3 | wal | 1 | 2,323 | 0.34 | 0.80 | 1.18 | 231.8 |
 | 3 | wal | 4 | 4,723 | 0.72 | 1.64 | 2.09 | 18.6 |
 | 3 | wal | 16 | 15,602 | 0.91 | 1.67 | 3.75 | 20.0 |
@@ -331,10 +322,6 @@ clients. Every request is a put.
 | mem | 1,000 | 72,258 | 0.19 | 0.51 |
 | mem | 10,000 | 38,083 | 0.41 | 0.72 |
 | mem | 100,000 | 20,236 | 0.78 | 1.40 |
-| dets | 100 | 3,505 | 3.67 | 25.4 |
-| dets | 1,000 | 3,299 | 3.86 | 24.8 |
-| dets | 10,000 | 2,305 | 4.18 | 57.1 |
-| dets | 100,000 | 859 | 11.0 | 265.5 |
 | wal | 100 | 15,316 | 0.93 | 4.13 |
 | wal | 1,000 | 6,496 | 1.22 | 7.64 |
 | wal | 10,000 | 7,536 | 1.35 | 11.7 |
@@ -404,9 +391,6 @@ server. No value is proposed while the follower is down.
 
 | Storage | Machine state | Log entries above the snapshot | Server start ms | Caught up ms | Files MB |
 |---|---|---|---|---|---|
-| dets | 1 MB | 18 | 19.1 | 274.0 | 2.0 |
-| dets | 10 MB | 34 | 37.0 | 37.9 | 12.3 |
-| dets | 100 MB | 54 | 214.6 | 271.9 | 134.8 |
 | wal | 1 MB | 18 | 5.24 | 5.97 | 2.0 |
 | wal | 10 MB | 31 | 7.94 | 8.78 | 11.9 |
 | wal | 100 MB | 55 | 26.4 | 27.3 | 103.5 |
@@ -530,10 +514,6 @@ changes 9 and 10.
    without a leader is between 1 and 2 election timeouts. A lower election
    timeout shortens the time in proportion.
 6. **Large values with wal.** See "Value size".
-7. **Restart with dets varies between runs.** In this run, the follower
-   with 1 MB of state caught up after 274 ms, and the follower with 100 MB
-   started in 215 ms. In the third run the figures were 17.7 ms and
-   24.1 ms. The cause was not investigated.
 
 No bottleneck was found in restart from a snapshot with wal at the sizes
 tested.
@@ -543,7 +523,7 @@ tested.
 - All nodes run on one machine. The results contain no network latency and
   no network bandwidth limit. The servers, the clients and the disk share
   10 cores and one disk.
-- The dets and wal results depend on the cost of a sync on this disk. The cost was
+- The wal results depend on the cost of a sync on this disk. The cost was
   not measured separately. The results do not transfer to another disk.
 - Each configuration was run once, except in the two snapshot suites. The variance between runs was not
   measured.
