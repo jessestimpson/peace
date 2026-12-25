@@ -20,6 +20,15 @@
 %% that earlier entry instead of the entry of the batch. This module then
 %% changes the ETS table to match, and the two states do not differ.
 %%
+%% A write or a snapshot of the backend can fail (see `disk_errors' in
+%% `peace_dst'). The server then stops. The files can hold the batch that
+%% failed, or not hold it, because the backend may have written the data
+%% before the sync failed. This module keeps such a batch as a batch in
+%% doubt. When the server opens its storage again, the backend must recover
+%% the state without the batch, or the state with the whole batch. The ETS
+%% table then holds the state that the backend recovered. A state that an
+%% open returned is durable: a later open must recover it again.
+%%
 %% This module has the snapshot form `stream' (see `peace_storage'). It
 %% keeps the chunks of a stream, and decodes them in the call that completes
 %% the snapshot. The ETS table changes in that call. A backend that is given
@@ -52,14 +61,21 @@ open(Id, Args = #{tab := Tab}) ->
             %% is given by name. Table names are per node, and the first
             %% start of a server happens before the server is placed on a
             %% node.
-            {ok, Disk, Opened} = eta_net:with_node(Node, fun() -> peace_storage:open(Mod, Id, DiskArgs) end),
-            State = {Tab, Id, {Mod, Disk, Node}},
-            Read = fun(Position) -> snapshot_read(Position, State) end,
-            {ok, Recovered} = peace_storage:load_snapshot(Read, ?DST_MACHINE, Opened),
-            ok = revert_unsynced(Tab, Id, maps:get(entries, Recovered, #{})),
-            Stored = stored(Tab, Id),
-            _ = Recovered =:= Stored orelse ets:insert(Tab, {{disk_differs, Id}, Recovered, Stored}),
-            {ok, State, Opened};
+            case eta_net:with_node(Node, fun() -> open_backend(Mod, Id, DiskArgs) end) of
+                {ok, Disk, Opened} ->
+                    State = {Tab, Id, {Mod, Disk, Node}},
+                    Read = fun(Position) -> snapshot_read(Position, State) end,
+                    {ok, Recovered} = peace_storage:load_snapshot(Read, ?DST_MACHINE, Opened),
+                    ok = revert_unsynced(Tab, Id, maps:get(entries, Recovered, #{})),
+                    ok = settle_in_doubt(Tab, Id, Recovered),
+                    true = ets:match_delete(Tab, {{unsynced, Id, '_'}, '_'}),
+                    Stored = stored(Tab, Id),
+                    _ = Recovered =:= Stored orelse ets:insert(Tab, {{disk_differs, Id}, Recovered, Stored}),
+                    {ok, State, Opened};
+                {error, Reason} ->
+                    peace_dst:bump(failed_opens),
+                    {error, Reason}
+            end;
         #{chunk_ms := ChunkMs} ->
             {ok, {Tab, Id, {chunk_ms, ChunkMs}}, stored(Tab, Id)};
         #{supply_incarnation := true} ->
@@ -73,6 +89,41 @@ open(Id, Args = #{tab := Tab}) ->
         _ ->
             {ok, {Tab, Id, none}, stored(Tab, Id)}
     end.
+
+%% Opens the backend. A backend may raise an exception in place of an error
+%% result. Only an exception that an injected error causes is an error of the
+%% open: such an exception holds the reason that eta gives to the operation.
+open_backend(Mod, Id, DiskArgs) ->
+    try
+        peace_storage:open(Mod, Id, DiskArgs)
+    catch
+        error:{badmatch, {error, Reason}} when Reason =:= eio; Reason =:= enospc ->
+            {error, Reason}
+    end.
+
+%% Decides whether the backend recovered the batch in doubt of a server. If
+%% the recovered state is not the state of the ETS table, the batch is
+%% applied to the table. `open/2' then compares the two states.
+settle_in_doubt(Tab, Id, Recovered) ->
+    case ets:take(Tab, {in_doubt, Id}) of
+        [] ->
+            ok;
+        [{_, Batch}] ->
+            case Recovered =:= stored(Tab, Id) of
+                true ->
+                    peace_dst:bump(in_doubt_lost);
+                false ->
+                    {ok, _} = write(Batch, {Tab, Id, none}),
+                    peace_dst:bump(in_doubt_kept)
+            end
+    end,
+    ok.
+
+%% Records a batch that the backend failed to write.
+failed(Batch, Reason, Tab, Id) ->
+    true = ets:insert(Tab, {{in_doubt, Id}, Batch}),
+    peace_dst:bump(storage_failures),
+    {error, Reason}.
 
 %% The state that the ETS table holds for a server.
 stored(Tab, Id) ->
@@ -94,15 +145,21 @@ stored(Tab, Id) ->
 
 write(Batch, {Tab, Id, Disk0, Snapshot}) ->
     %% A write between two chunks of a snapshot.
-    {ok, {Tab, Id, Disk}} = write(Batch, {Tab, Id, Disk0}),
-    {ok, {Tab, Id, Disk, Snapshot}};
+    case write(Batch, {Tab, Id, Disk0}) of
+        {ok, {Tab, Id, Disk}} -> {ok, {Tab, Id, Disk, Snapshot}};
+        {error, Reason} -> {error, Reason}
+    end;
 write(Batch, {Tab, Id, {Mod, Disk0, Node}}) ->
     %% No code between the two writes yields to the scheduler, so a kill
     %% cannot happen between the two writes.
-    {ok, Disk} = eta_net:with_node(Node, fun() -> peace_storage:write(Mod, Batch, Disk0) end),
-    ok = note_unsynced(Batch, Tab, Id),
-    {ok, _} = write(Batch, {Tab, Id, none}),
-    {ok, {Tab, Id, {Mod, Disk, Node}}};
+    case eta_net:with_node(Node, fun() -> peace_storage:write(Mod, Batch, Disk0) end) of
+        {ok, Disk} ->
+            ok = note_unsynced(Batch, Tab, Id),
+            {ok, _} = write(Batch, {Tab, Id, none}),
+            {ok, {Tab, Id, {Mod, Disk, Node}}};
+        {error, Reason} ->
+            failed(Batch, Reason, Tab, Id)
+    end;
 write(Batch, {Tab, Id, Slow = {chunk_ms, _}}) ->
     {ok, _} = write(Batch, {Tab, Id, none}),
     {ok, {Tab, Id, Slow}};
@@ -196,16 +253,27 @@ snapshot_form() ->
 %% The state during a stream is `{Tab, Id, Disk, {stream, Index, Chunks}}'.
 %% `Chunks' holds the chunks in reverse order.
 snapshot_stream_begin(Index, {Tab, Id, Disk0}) ->
-    {ok, Disk} = on_stream_disk(fun(Mod, Backend) -> Mod:snapshot_stream_begin(Index, Backend) end, Disk0),
-    {ok, {Tab, Id, Disk, {stream, Index, []}}}.
+    case on_stream_disk(fun(Mod, Backend) -> Mod:snapshot_stream_begin(Index, Backend) end, Disk0) of
+        {ok, Disk} -> {ok, {Tab, Id, Disk, {stream, Index, []}}};
+        {error, Reason} -> stream_failed(Reason)
+    end.
 
 snapshot_stream_chunk(Chunk, {Tab, Id, Disk0, {stream, Index, Chunks}}) ->
     _ = case Disk0 of
         {chunk_ms, ChunkMs} -> eta_time:sleep(ChunkMs);
         _ -> ok
     end,
-    {ok, Disk} = on_stream_disk(fun(Mod, Backend) -> Mod:snapshot_stream_chunk(Chunk, Backend) end, Disk0),
-    {ok, {Tab, Id, Disk, {stream, Index, [Chunk | Chunks]}}}.
+    case on_stream_disk(fun(Mod, Backend) -> Mod:snapshot_stream_chunk(Chunk, Backend) end, Disk0) of
+        {ok, Disk} -> {ok, {Tab, Id, Disk, {stream, Index, [Chunk | Chunks]}}};
+        {error, Reason} -> stream_failed(Reason)
+    end.
+
+%% A stream that fails before its end changes nothing that is stored. No
+%% batch is in doubt.
+stream_failed(Reason) ->
+    peace_dst:bump(storage_failures),
+    peace_dst:bump(stream_failures),
+    {error, Reason}.
 
 %% No code between the write to the backend and the write to the ETS table
 %% yields to the scheduler, so a kill cannot happen between the two.
@@ -216,11 +284,16 @@ snapshot_stream_end(Size, Crc, {Tab, Id, Disk0, {stream, Index, Reversed}}) ->
     Batch = #{snapshot => {Index, Snapshot}},
     case streams(Disk0) of
         true ->
-            {ok, Disk} = on_stream_disk(fun(Mod, Backend) -> Mod:snapshot_stream_end(Size, Crc, Backend) end, Disk0),
-            %% The end of the stream synced every entry.
-            ok = note_unsynced(Batch, Tab, Id),
-            {ok, _} = write(Batch, {Tab, Id, none}),
-            {ok, {Tab, Id, Disk}};
+            case on_stream_disk(fun(Mod, Backend) -> Mod:snapshot_stream_end(Size, Crc, Backend) end, Disk0) of
+                {ok, Disk} ->
+                    %% The end of the stream synced every entry.
+                    ok = note_unsynced(Batch, Tab, Id),
+                    {ok, _} = write(Batch, {Tab, Id, none}),
+                    {ok, {Tab, Id, Disk}};
+                {error, Reason} ->
+                    peace_dst:bump(checkpoint_failures),
+                    failed(Batch, Reason, Tab, Id)
+            end;
         false ->
             write(Batch, {Tab, Id, Disk0})
     end.
@@ -238,8 +311,10 @@ on_stream_disk(Fun, Disk) ->
     case streams(Disk) of
         true ->
             {Mod, Backend0, Node} = Disk,
-            {ok, Backend} = eta_net:with_node(Node, fun() -> Fun(Mod, Backend0) end),
-            {ok, {Mod, Backend, Node}};
+            case eta_net:with_node(Node, fun() -> Fun(Mod, Backend0) end) of
+                {ok, Backend} -> {ok, {Mod, Backend, Node}};
+                {error, Reason} -> {error, Reason}
+            end;
         false ->
             {ok, Disk}
     end.

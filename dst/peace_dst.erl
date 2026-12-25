@@ -135,6 +135,14 @@
 %% loses the file data and the directory operations that the server did not
 %% sync. The dets backend runs on `eta_dets', which loses nothing.
 %%
+%% `disk_errors => P', with `disk => wal', makes each write, sync and rename
+%% of a file fail with the probability P. The failures are those of `error_p'
+%% of `eta_disk'. A failed write stores a part of the data. A server whose
+%% storage fails stops. Its node continues to run, so the files keep the data
+%% that was not synced. The operation `{restart, I}' starts the first server
+%% at or after `I' that does not run. A restart and a later crash of the node
+%% therefore test that a server recovers only durable data.
+%%
 %% `clock_drift => P' makes the clocks of two servers in every three run P
 %% per cent fast. Clock drift affects only read leases. A lease allows for a
 %% drift of one tenth. When the drift is far enough beyond one tenth, a read
@@ -267,6 +275,10 @@
 %% <li>`unsynced_wal' - with `disk => wal', the write-ahead log backend
 %%   never syncs. See `peace_dst_nosync_io'. This mode shows that
 %%   `disk_recovers' can fail when a kill loses unsynced data.</li>
+%% <li>`ignored_sync_errors' - with `disk => wal' and `disk_errors', the
+%%   write-ahead log backend continues after a failed sync. See
+%%   `peace_dst_ignored_sync_io'. This mode shows that `disk_recovers' can
+%%   fail when a sync fails.</li>
 %% <li>`no_snapshot_guard' - a candidate becomes leader on a promise from an
 %%   acceptor that has dropped indexes that the candidate never learned.
 %%   This is the same change as `formal/FPaxosNoSnapshotGuard.cfg'.</li>
@@ -365,7 +377,7 @@ init(_Seed, Config) ->
     %% `preload => [peace]' does not load them. The harness loads them here.
     %% Loading a module during a run would make a call to the code server,
     %% and the scheduler does not control the code server.
-    [{module, M} = code:ensure_loaded(M) || M <- [peace_dst_client, peace_dst_machine, peace_dst_storage, peace_dst_lossy_disk, peace_dst_nosync_io, peace_dst_trace, peace_dst_history]],
+    [{module, M} = code:ensure_loaded(M) || M <- [peace_dst_client, peace_dst_machine, peace_dst_storage, peace_dst_lossy_disk, peace_dst_nosync_io, peace_dst_ignored_sync_io, peace_dst_trace, peace_dst_history]],
     %% The table is an `ordered_set', so that reading the disk of one server
     %% is a range read and not a scan of the whole table.
     Tab = ets:new(peace_dst, [public, ordered_set]),
@@ -431,6 +443,7 @@ init(_Seed, Config) ->
         upgrade => Mode =:= send_latest orelse Mode =:= no_config_request orelse maps:get(upgrade, Config, false),
         mode => Mode,
         storage_loss => storage_loss(Mode, Config),
+        disk_errors => maps:get(disk_errors, Config, 0.0),
         configs => Configs,
         faults => maps:get(faults, Config, true),
         churn => maps:get(churn, Config, false),
@@ -522,6 +535,7 @@ sentences(Config) ->
         flag(Config, churn, false, <<"Churn: forced elections, split clusters, stale learned messages.">>),
         flag(Config, reconfigure, false, <<"Clients request membership changes.">>),
         flag(Config, storage_loss, false, <<"A restarted server can lose its disk and replace its old member.">>),
+        flag(Config, disk_errors, false, <<"Writes, syncs and renames of files can fail. A server whose storage fails stops.">>),
         flag(Config, gates, false, <<"Server gates open and close.">>),
         flag(Config, passive, false, <<"A restarted server stays passive until a client activates it.">>),
         flag(Config, upgrade, false, <<"Servers restart with newer or older message versions.">>),
@@ -809,12 +823,16 @@ execute({rumour, I}, S = #{tab := Tab, ids := Ids, n := N, storage_loss := Loss}
         _ ->
             S
     end;
-execute(boot, S = #{n := N}) ->
+execute(boot, S = #{n := N, disk_errors := ErrorP}) ->
+    _ = ErrorP > 0.0 andalso eta_disk:set_policy((eta_disk:policy())#{error_p => ErrorP}),
     lists:foldl(fun(I, Acc) -> execute({restart, I}, Acc) end, S#{booted := true}, lists:seq(1, N));
-execute({restart, I}, S = #{storage_loss := true, n := N}) ->
-    %% A run with `storage_loss' restarts the first server at or after `I'
-    %% that does not run, so that most servers that lose their disk ask to
-    %% be replaced before the run ends.
+execute({restart, I}, S = #{booted := true, storage_loss := Loss, disk_errors := ErrorP, n := N}) when
+    Loss; ErrorP > 0.0
+->
+    %% A run with `storage_loss' or `disk_errors' restarts the first server
+    %% at or after `I' that does not run. Most servers that lose their disk
+    %% then ask to be replaced before the run ends, and most servers whose
+    %% storage failed run again.
     Down = [J || K <- lists:seq(0, N - 1), J <- [(I - 1 + K) rem N + 1], server_pid(J) =:= undefined],
     case Down of
         [J | _] -> restart(J, S);
@@ -1559,6 +1577,9 @@ server_config1(I, Id, _Founders, Mode, Tab, Config) ->
             {wal, unsynced_wal} ->
                 Args = #{dir => disk_dir(), io => peace_dst_nosync_io, checkpoint_sync_bytes => 48},
                 #{tab => Tab, node => node_name(I), disk => {peace_storage_wal, Args}};
+            {wal, ignored_sync_errors} ->
+                Args = #{dir => disk_dir(), io => peace_dst_ignored_sync_io, checkpoint_sync_bytes => 48},
+                #{tab => Tab, node => node_name(I), disk => {peace_storage_wal, Args}};
             {wal, _} ->
                 #{tab => Tab, node => node_name(I), disk => {peace_storage_wal, #{dir => disk_dir(), checkpoint_sync_bytes => 48}}}
         end,
@@ -1627,6 +1648,8 @@ server_config1(I, Id, _Founders, Mode, Tab, Config) ->
         lossy_disk ->
             Base;
         unsynced_wal ->
+            Base;
+        ignored_sync_errors ->
             Base;
         amnesia ->
             Base#{storage => {peace_dst_storage, #{tab => Tab, amnesia => true}}, unsafe_fixed_incarnation => true}

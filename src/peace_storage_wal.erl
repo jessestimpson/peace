@@ -84,6 +84,16 @@
 %% A synced record that is damaged and is the last record of the log cannot
 %% be told apart from a torn write. `open/2' removes it.
 %%
+%% == Recovered data is durable ==
+%%
+%% The files can hold data that is not durable when `open/2' reads them. If
+%% a sync fails, the server stops, and the record that it wrote can be in
+%% the log. If only the process of the server stops, the same is true of a
+%% record that was not yet synced. A server that recovers such a record acts
+%% on it, and does not write it again. `open/2' therefore syncs the log and
+%% the directory before it returns. It deletes the files of other
+%% generations after that sync.
+%%
 %% == Limitations ==
 %%
 %% <ul>
@@ -99,6 +109,11 @@
 %%   `snapshot_interval => infinity' the log grows without limit.</li>
 %% <li>The backend holds in memory a map of the entries above the snapshot,
 %%   to write them into the next checkpoint.</li>
+%% <li>After a sync has failed, some file systems report the next sync of
+%%   the file as successful, although the data was not written. `open/2'
+%%   does not detect this. A restart of a server on the same files after a
+%%   failed sync is therefore safe only if the file system reports the
+%%   error again or writes the data.</li>
 %% </ul>
 -module(peace_storage_wal).
 
@@ -206,9 +221,10 @@ other_generation_files(Dir, Generation, Checkpoints, Logs) ->
 
 open_generation(Dir, Generation, OtherFiles, Args) ->
     maybe
-        {ok, Contents, Snapshot} ?= recover_generation(Dir, Generation, OtherFiles),
+        {ok, Contents, Snapshot} ?= recover_generation(Dir, Generation),
         IoMod = maps:get(io, Args, file),
-        {ok, LogFd} = open_log(IoMod, Dir, Generation),
+        {ok, LogFd} ?= open_log(IoMod, Dir, Generation),
+        ok = delete_files(OtherFiles),
         Wal = #wal{
             dir = Dir,
             io_mod = IoMod,
@@ -220,12 +236,10 @@ open_generation(Dir, Generation, OtherFiles, Args) ->
         {ok, Wal, stored(Contents, Snapshot)}
     end.
 
-%% Reads the checkpoint and the log of the generation. Deletes the files of
-%% every other generation after the checkpoint is read without an error.
-recover_generation(Dir, Generation, OtherFiles) ->
+%% Reads the checkpoint and the log of the generation.
+recover_generation(Dir, Generation) ->
     maybe
         {ok, CheckpointContents, Snapshot} ?= read_checkpoint(Dir, Generation),
-        ok = delete_files(OtherFiles),
         {ok, Contents} ?= replay(generation_file(Dir, Generation, ".wal"), CheckpointContents),
         {ok, Contents, Snapshot}
     end.
@@ -538,14 +552,29 @@ encode_checkpoint_end(Contents, #checkpoint{index = Index, size = Size}) ->
     encode_record({checkpoint, Promised, Index, Size, Entries, Meta}).
 
 %% Opens the log of a generation for appending. Creates the log if it does
-%% not exist.
+%% not exist. The log and the directory are durable after this function has
+%% returned. See "Recovered data is durable".
 open_log(IoMod, Dir, Generation) ->
     Path = generation_file(Dir, Generation, ".wal"),
     case filelib:is_regular(Path) of
         true ->
-            io_open(IoMod, Path, [append, raw, binary]);
+            open_existing_log(IoMod, Dir, Path);
         false ->
             create_log(IoMod, Dir, Path)
+    end.
+
+open_existing_log(IoMod, Dir, Path) ->
+    maybe
+        {ok, LogFd} ?= io_open(IoMod, Path, [append, raw, binary]),
+        Synced = io_sync(IoMod, LogFd),
+        DirSynced = sync_dir(IoMod, Dir),
+        case {Synced, DirSynced} of
+            {ok, ok} ->
+                {ok, LogFd};
+            Failed ->
+                _ = file:close(LogFd),
+                {error, {sync_log, Failed}}
+        end
     end.
 
 create_log(IoMod, Dir, Path) ->
@@ -559,7 +588,8 @@ create_log(IoMod, Dir, Path) ->
 
 create_log_result(ok, ok, ok, LogFd) ->
     {ok, LogFd};
-create_log_result(Written, Synced, DirSynced, _LogFd) ->
+create_log_result(Written, Synced, DirSynced, LogFd) ->
+    _ = file:close(LogFd),
     {error, {create_log, {Written, Synced, DirSynced}}}.
 
 sync_dir(IoMod, Dir) ->
