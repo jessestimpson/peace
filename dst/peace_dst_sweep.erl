@@ -72,8 +72,6 @@ workloads() ->
         faults(formation_first, #{seeded => first}),
         faults(formation_membership, Member#{seeded => first}),
         faults(formation_storage_loss, Loss#{seeded => all}),
-        faults(dets, #{disk => dets}),
-        faults(dets_flexible, Four#{disk => dets}),
         {wal, fun(Seed) -> peace_dst_tests:wal(Seed, #{}) end},
         {wal_flexible, fun(Seed) -> peace_dst_tests:wal(Seed, Four) end},
         {disk_errors, fun(Seed) -> peace_dst_tests:wal(Seed, #{disk_errors => 0.01}) end},

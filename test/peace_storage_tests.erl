@@ -1,24 +1,14 @@
-%% These tests check the contract between every durable storage backend and
-%% `peace_server'. After any sequence of writes, an open returns exactly
+%% These tests check the contract between the durable storage backend,
+%% `peace_storage_wal', and `peace_server'. After any sequence of writes, an open returns exactly
 %% what was written. This holds whether the previous owner closed the store
 %% or was killed while the owner held the store. `peace_storage_check'
 %% performs the check.
 %%
-%% The backends are `peace_storage_dets' and `peace_storage_wal'.
-%%
-%% The simulation also runs the dets backend, but on the replacement for
-%% dets that eta provides. The reason is that a real dets table is served by
-%% processes that the scheduler of the simulation does not control. These
-%% tests therefore check the backend on real dets. The contract checked here
-%% is the contract that the simulation assumes of a disk.
+%% The tests use real files. The contract checked here is the contract that
+%% the simulation assumes of a disk.
 -module(peace_storage_tests).
 
 -include_lib("eunit/include/eunit.hrl").
-
-dets_test_() ->
-    {timeout, 120, fun() ->
-        lists:foreach(fun(Seed) -> conforms(peace_storage_dets, Seed) end, lists:seq(1, 20))
-    end}.
 
 wal_test_() ->
     {timeout, 120, fun() ->
@@ -29,19 +19,13 @@ wal_test_() ->
 %% `snapshot_form/0' receives the term.
 snapshot_form_test() ->
     ?assertEqual(stream, peace_storage:snapshot_form(peace_storage_wal)),
-    ?assertEqual(term, peace_storage:snapshot_form(peace_storage_dets)),
     ?assertEqual(term, peace_storage:snapshot_form(peace_storage_mem)).
-
-wal_empty_test() ->
-    with_dir(fun(Dir) ->
-        ?assertEqual(#{entries => #{}}, peace_storage_check:open_and_close(peace_storage_wal, #{dir => Dir}))
-    end).
 
 %% An open of a store that was never written to recovers no data. The open
 %% returns that empty result in the shape that `peace_core:init/2' reads.
-dets_empty_test() ->
+wal_empty_test() ->
     with_dir(fun(Dir) ->
-        ?assertEqual(#{entries => #{}}, peace_storage_check:open_and_close(peace_storage_dets, #{dir => Dir}))
+        ?assertEqual(#{entries => #{}}, peace_storage_check:open_and_close(peace_storage_wal, #{dir => Dir}))
     end).
 
 %% ---------------------------------------------------------------------------

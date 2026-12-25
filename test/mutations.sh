@@ -70,8 +70,10 @@ mutate test peace_quorum_tests:exhaustive_matches_arithmetic_test src/peace_quor
 
 # D4. A torn record stays in the log.
 mutate test peace_storage_wal_tests:torn_write_test src/peace_storage_wal.erl \
-    'ok = truncate(Path, Offset),' \
-    'ok = truncate(Path, Offset + byte_size(Records)),'
+    '{ok, Contents, Offset}
+            end' \
+    '{ok, Contents, Offset + byte_size(Records)}
+            end'
 
 # D6. A damaged record is removed although a valid record follows it.
 mutate test peace_storage_wal_tests:damaged_record_test src/peace_storage_wal.erl \
@@ -101,11 +103,6 @@ mutate test peace_snapshot_tests:damaged_test src/peace_snapshot.erl \
 mutate generator peace_storage_tests:wal_test_ src/peace_storage_wal.erl \
     'meta = maps:get(meta, Batch, Meta),' \
     'meta = Meta,'
-
-# D5. The entry at the index of a snapshot is not removed.
-mutate generator peace_storage_tests:dets_test_ src/peace_storage_dets.erl \
-    "{'=<', '\$1', Index}" \
-    "{'<', '\$1', Index}"
 
 echo "$count mutations, $survived not rejected."
 [ "$survived" -eq 0 ]

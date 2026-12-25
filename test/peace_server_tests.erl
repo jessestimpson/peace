@@ -255,12 +255,12 @@ stored_identity_test() ->
     %% `erlang:unique_integer/1' starts from the same values in every
     %% Erlang node. A directory of an earlier run is deleted.
     _ = file:del_dir_r(Dir),
-    Storage = {peace_storage_dets, #{dir => Dir}},
+    Storage = {peace_storage_wal, #{dir => Dir}},
     Config = fun(Name) -> #{id => {Name, node()}, machine => {module, peace_test_machine, #{}}, storage => Storage} end,
     Write = fun(Name, Batch) ->
-        {ok, Tab, _} = peace_storage_dets:open({Name, node()}, #{dir => Dir}),
-        {ok, Tab} = peace_storage_dets:write(Batch, Tab),
-        ok = peace_storage_dets:close(Tab)
+        {ok, Opened, _} = peace_storage_wal:open({Name, node()}, #{dir => Dir}),
+        {ok, Written} = peace_storage_wal:write(Batch, Opened),
+        ok = peace_storage_wal:close(Written)
     end,
     try
         Kept = peace_server_tests_kept,
@@ -273,8 +273,8 @@ stored_identity_test() ->
         ok = gen_server:stop(Pid2),
         %% The format of the stored data is stored with the identity.
         #{stored := Format} = peace:versions(),
-        {ok, Tab0, #{meta := #{format := Format}}} = peace_storage_dets:open({Kept, node()}, #{dir => Dir}),
-        ok = peace_storage_dets:close(Tab0),
+        {ok, Kept0, #{meta := #{format := Format}}} = peace_storage_wal:open({Kept, node()}, #{dir => Dir}),
+        ok = peace_storage_wal:close(Kept0),
         %% Data in a later format. The server does not start.
         ok = Write(peace_server_tests_later, #{meta => #{node => node(), incarnation => <<2>>, format => Format + 1}}),
         ?assertEqual(

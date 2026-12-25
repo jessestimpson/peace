@@ -93,8 +93,7 @@ Software that peace runs on:
 | Dependency | Version | Used for | Behaviour assumed | Treatment in each method |
 |---|---|---|---|---|
 | Erlang/OTP: the emulator, `kernel` and `stdlib` | 28.3 in GitHub Actions, 28 in the Jepsen test | Processes, distribution, files, timers and the monotonic clock | A message between two processes is not altered. `file:sync/1` and `file:datasync/1` return after the data is on the disk. This does not hold on macOS: see `A1`. The monotonic clock does not go backwards. | `EXH`, `GEN`, `JEPSEN`: included. `SIM`, `TRACE`, `PORC`: eta replaces the scheduler, the clock, the network and the disk. `TLC`, `IND`: not in the models. |
-| dets, in `stdlib` | The same | The `peace_storage_dets` backend | A dets file holds the objects that were written before the last sync. | `GEN`: included. `SIM`: replaced by `eta_dets`. `JEPSEN`: not used. |
-| The operating system and the disk | Not fixed | Storage of the write-ahead log and the dets files | Data that was synced is read back unchanged after a restart. This is assumption `A1`. | `EXH`, `GEN`: included. `EXH` changes the files of the write-ahead log. `SIM`: replaced by the simulated disk of eta. `JEPSEN`: included, on one shared disk. |
+| The operating system and the disk | Not fixed | Storage of the write-ahead log | Data that was synced is read back unchanged after a restart. This is assumption `A1`. | `EXH`, `GEN`: included. `EXH` changes the files of the write-ahead log. `SIM`: replaced by the simulated disk of eta. `JEPSEN`: included, on one shared disk. |
 
 peace declares no other dependency. `rebar.config` has an empty `deps`
 list outside the `dst` profile.
@@ -163,11 +162,11 @@ Bounds of the protocol model:
 
 | Id | Property | Method | Bound |
 |---|---|---|---|
-| `D1` | A server has sent a storage write for every change to its promise, its accepted entries and its snapshot index (`storage_matches_memory`). | `SIM` | Every run with the dets backend or the write-ahead log backend. |
+| `D1` | A server has sent a storage write for every change to its promise, its accepted entries and its snapshot index (`storage_matches_memory`). | `SIM` | Every run with the write-ahead log backend. |
 | `D2` | `K2` to `K5` hold when a killed node loses the file data and the directory operations that the node did not sync. | `SIM` | The write-ahead log workload, on the simulated disk of eta. |
-| `D7` | `K2` to `K5` hold when a write, a sync or a rename of a file fails. A server whose storage failed stops, and recovers the state without the failed write or with the whole failed write when it starts again. A state that a server recovered is recovered again after a crash of the node (`disk_recovers`). | `SIM` | The disk errors workload: 150 runs with the write-ahead log backend. Each write, sync and rename fails with a probability of 0.01. |
+| `D7` | `K2` to `K5` hold when a write, a sync or a rename of a file fails. A server whose storage failed stops, and recovers the state without the failed write or with the whole failed write when it starts again. A state that a server recovered is recovered again after a crash of the node (`disk_recovers`). This holds also if the file system drops the data of a failed sync and reports the next sync as successful. | `SIM` | The disk errors workload: 150 runs with the write-ahead log backend. Each write, sync and rename fails with a probability of 0.01, and a failed sync of a file drops the data. |
 | `D4` | An open of the write-ahead log after a torn write of the last record recovers the data before that record, and removes the rest of the record from the file. | `EXH` | One log with two records. The second record is cut at every length (`torn_write_test`). |
-| `D5` | Both durable backends recover the stored state after the process that opened the store closes it or is killed. | `GEN` | Real files. 20 seeds for each backend. Each seed gives 6 rounds of 1 to 8 random batches (`peace_storage_check`). |
+| `D5` | The write-ahead log backend recovers the stored state after the process that opened the store closes it or is killed. | `GEN` | Real files. 20 seeds. Each seed gives 6 rounds of 1 to 8 random batches (`peace_storage_check`). |
 | `D6` | An open of the write-ahead log returns an error if one byte of a record that a valid record follows, or one byte of a checkpoint, has changed. | `EXH` | Each byte in turn, with one changed value for each byte: the first record of one log with two records (`damaged_record_test`), and two checkpoints (`damaged_checkpoint_test`, `damaged_stream_checkpoint_test`). |
 
 ### Linearizability
@@ -261,7 +260,7 @@ model is one incarnation of a server.
 
 The entries with the method `SIM` and the bound "every run" refer to these
 workloads of [dst/peace_dst.erl](dst/peace_dst.erl): happy path, lost reply, faults, churn,
-membership, dets, write-ahead log, disk errors, storage loss, gates, passive servers,
+membership, write-ahead log, disk errors, storage loss, gates, passive servers,
 formation with a machine state, slow snapshot storage, and upgrade. [README.md](README.md),
 "Deterministic simulation", describes each one.
 
@@ -275,12 +274,12 @@ changes that must make it fail.
 | `TLC` | Mutations of the models, each of which removes one safeguard | 8 mutations in 10 configs |
 | `TLC` | Reachability checks, each of which shows that the model reaches a state that the properties depend on | 11 configs |
 | `IND` | Quorums that do not intersect, and the model without the second stale-leader rule | 2 |
-| `SIM` | Planted bugs in the code or the harness | 18 |
+| `SIM` | Planted bugs in the code or the harness | 17 |
 | `TRACE` | Planted bugs | 4 |
 | `PORC` | Planted bugs | 3 |
 | `JEPSEN` | Nodes that answer reads from local state (`--stale-reads`) | 1 |
 | `EXH` | Mutations of the source, one for each test that an entry names ([test/mutations.sh](test/mutations.sh)) | 7 |
-| `GEN` | Mutations of the source, one for each backend ([test/mutations.sh](test/mutations.sh)) | 2 |
+| `GEN` | A mutation of the source ([test/mutations.sh](test/mutations.sh)) | 1 |
 
 `TRACE` rejects 30 of 30 runs with quorums that do not intersect, 25 of 30
 runs with a server that keeps its incarnation after it loses its disk, 15
@@ -301,17 +300,10 @@ this file is also not verified.
   contain it.
 - **Sessions after eviction.** A copy of the first value of an evicted
   session that is decided later is applied again.
-- **A sync that succeeds after a failed sync without writing the data.**
-  Some file systems, including file systems of Linux, drop the data of a
-  failed sync and report the next sync as successful. A server that is
-  started again on the same files, without a restart of the machine, can
-  then recover data that is not durable. In the simulated disk of eta, the
-  data stays not durable until a sync succeeds. `D7` does not cover this
-  case.
 - **Failed reads and damaged data in the simulation.** The simulated disk
   does not make an open, a read or a delete of a file fail, and does not
   change data that was synced. `D4` and `D6` cover damage for the cases that
-  they state. The simulation does not make operations of dets fail.
+  they state.
 - **Liveness.** No model has a liveness property. `K6` is the only entry
   about progress, and it is a generated check.
 - **A proof for every cluster size.** `IND` fixes the number of acceptors,

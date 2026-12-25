@@ -537,32 +537,6 @@ missing_base_index_is_caught_test_() ->
         ?assertMatch({violation, #{property := _}}, maps:get(outcome, Result))
     end}.
 
-%% This test runs the shipped dets backend under the same faults. Every
-%% server that reopens its file recovers the state that the server wrote,
-%% across kills, snapshots and truncation.
-dets_backend_test_() ->
-    {timeout, ?TIMEOUT, fun() ->
-        ok = peace_dst:reset_stats(),
-        sweep(lists:seq(1, 60), fun(Seed) -> opts(Seed, #{disk => dets}) end),
-        sweep(lists:seq(1, 30), fun(Seed) -> opts(Seed, #{disk => dets, servers => 5, quorum => {counting, 4, 2}}) end),
-        Stats = #{snapshots := Snapshots} = peace_dst:stats(),
-        exercised(Stats),
-        ?assert(Snapshots > 0, Stats)
-    end}.
-
-%% This test shows that the check in `dets_backend_test_' can fail. The
-%% test uses a backend that does not write promises.
-lossy_disk_is_caught_test_() ->
-    {timeout, ?TIMEOUT, fun() ->
-        ok = peace_dst:reset_stats(),
-        Config = #{disk => dets},
-        {Seed, Result} = first_violation(lists:seq(1, 100), fun(Seed) ->
-            opts(Seed, Config#{mode => lossy_disk})
-        end),
-        ?assertMatch({violation, #{property := disk_recovers}}, maps:get(outcome, Result)),
-        ?assertEqual(ok, maps:get(outcome, run(opts(Seed, Config))), {seed, Seed})
-    end}.
-
 %% This test runs the shipped write-ahead log backend under the same faults,
 %% on the simulated disk of eta. A kill of a node loses the file data and
 %% the directory operations that the server did not sync. Every server that

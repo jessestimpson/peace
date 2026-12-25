@@ -93,7 +93,7 @@ suite(throughput) ->
              || Clients <- [1, 4, 16, 64, 256]
             ]
         end)
-     || Storage <- [mem, dets, wal], N <- [3, 5]
+     || Storage <- [mem, wal], N <- [3, 5]
     ],
     ok;
 %% Writes with values of 100 bytes to 100 kB.
@@ -108,7 +108,7 @@ suite(value_size) ->
              || Bytes <- [100, 1000, 10000, 100000]
             ]
         end)
-     || Storage <- [mem, dets, wal]
+     || Storage <- [mem, wal]
     ],
     ok;
 %% Writes to 5 servers, with each quorum system and each `propose_to'.
@@ -163,7 +163,7 @@ suite(restart) ->
         with_cluster(#{servers => 3, storage => Storage, opts => #{snapshot_interval => 64}}, fun(C) ->
             restart_trial(C, Storage, MB)
         end)
-     || Storage <- [dets, wal], MB <- [1, 10, 100]
+     || Storage <- [wal], MB <- [1, 10, 100]
     ],
     ok;
 %% The latency of puts while a follower receives a snapshot of a given
@@ -255,7 +255,6 @@ start_cluster(Spec = #{servers := N, storage := StorageKind}) ->
     Storage =
         case StorageKind of
             mem -> {peace_storage_mem, #{}};
-            dets -> {peace_storage_dets, #{dir => filename:absname(Dir)}};
             wal -> {peace_storage_wal, #{dir => filename:absname(Dir)}};
             slow_wal -> {peace_storage_wal, #{dir => filename:absname(Dir), io => peace_bench_slow_io}}
         end,
@@ -864,11 +863,11 @@ probe_loop(Leader, Parent, Times) ->
         probe_loop(Leader, Parent, [T1 - T0 | Times])
     end.
 
-%% The size of the files of a server. The dets backend has one file. The
-%% write-ahead log backend has one directory.
+%% The size of the files of a server. The write-ahead log backend has one
+%% directory for each server.
 file_mb(#{dir := Dir}, {Name, Node}) ->
     Base = filename:join(Dir, lists:concat([Name, "@", Node])),
-    Files = [Base ++ ".peace" | filelib:wildcard(filename:join(Base, "*"))],
+    Files = filelib:wildcard(filename:join(Base, "*")),
     io_lib:format("~.1f", [lists:sum([filelib:file_size(F) || F <- Files]) / 1048576]).
 
 %% ---------------------------------------------------------------------------

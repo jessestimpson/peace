@@ -113,7 +113,7 @@ durable_restart(Ids0) ->
         filename:basedir(user_cache, "peace_tests"),
         integer_to_list(erlang:unique_integer([positive]))
     ]),
-    Opts = (fast())#{storage => {peace_storage_dets, #{dir => Dir}}},
+    Opts = (fast())#{storage => {peace_storage_wal, #{dir => Dir}}},
     Config = fun(Id) -> Opts#{id => Id, machine => ?TEST_MACHINE} end,
     {setup, fun() -> empty_dir(Dir) end, fun(_) -> file:del_dir_r(Dir) end,
         ?_test(begin
@@ -141,7 +141,7 @@ rolling_upgrade(Ids0) ->
         filename:basedir(user_cache, "peace_tests"),
         integer_to_list(erlang:unique_integer([positive]))
     ]),
-    Opts = (fast())#{storage => {peace_storage_dets, #{dir => Dir}}},
+    Opts = (fast())#{storage => {peace_storage_wal, #{dir => Dir}}},
     Config = fun(Id, Range) -> Opts#{id => Id, machine => ?TEST_MACHINE, test_msg_versions => Range} end,
     Upgrade = fun(Id, Range, N) ->
         ok = peace:stop_server(Id),
@@ -198,7 +198,7 @@ rolling_upgrade(Ids0) ->
         end)}.
 
 %% This test uses sessions, snapshots and leases together, through the
-%% public API and the dets backend.
+%% public API and the write-ahead log backend.
 sessions_snapshots_and_leases(Ids0) ->
     Ids = lists:sublist(Ids0, 3),
     Dir = filename:join([
@@ -206,7 +206,7 @@ sessions_snapshots_and_leases(Ids0) ->
         integer_to_list(erlang:unique_integer([positive]))
     ]),
     Opts = (fast())#{
-        storage => {peace_storage_dets, #{dir => Dir}},
+        storage => {peace_storage_wal, #{dir => Dir}},
         snapshot_interval => 3,
         read_lease_ms => 100
     },

@@ -26,13 +26,11 @@
 %% group and makes one call to `write/2' for the group. A backend that syncs
 %% once per call therefore performs group commit.
 %%
-%% peace includes three backends:
+%% peace includes two backends:
 %%
 %% <ul>
 %% <li>`peace_storage_wal' is durable and is the default. It uses a
 %%   write-ahead log with a checksum on every record.</li>
-%% <li>`peace_storage_dets' is durable. It uses one dets file per
-%%   server.</li>
 %% <li>`peace_storage_mem' stores nothing. `write/2' discards the batch,
 %%   and `open/2' recovers no data. The only copy of the data is the state
 %%   of the server process. This backend is for tests, and for clusters in
