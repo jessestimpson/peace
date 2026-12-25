@@ -61,7 +61,7 @@ open(Id, Args = #{tab := Tab}) ->
             %% is given by name. Table names are per node, and the first
             %% start of a server happens before the server is placed on a
             %% node.
-            case eta_net:with_node(Node, fun() -> open_backend(Mod, Id, DiskArgs) end) of
+            case eta_net:with_node(Node, fun() -> peace_storage:open(Mod, Id, DiskArgs) end) of
                 {ok, Disk, Opened} ->
                     State = {Tab, Id, {Mod, Disk, Node}},
                     Read = fun(Position) -> snapshot_read(Position, State) end,
@@ -88,17 +88,6 @@ open(Id, Args = #{tab := Tab}) ->
             {ok, {Tab, Id, none}, (stored(Tab, Id))#{incarnation => {supplied, N}}};
         _ ->
             {ok, {Tab, Id, none}, stored(Tab, Id)}
-    end.
-
-%% Opens the backend. A backend may raise an exception in place of an error
-%% result. Only an exception that an injected error causes is an error of the
-%% open: such an exception holds the reason that eta gives to the operation.
-open_backend(Mod, Id, DiskArgs) ->
-    try
-        peace_storage:open(Mod, Id, DiskArgs)
-    catch
-        error:{badmatch, {error, Reason}} when Reason =:= eio; Reason =:= enospc ->
-            {error, Reason}
     end.
 
 %% Decides whether the backend recovered the batch in doubt of a server. If

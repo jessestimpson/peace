@@ -165,7 +165,7 @@ Bounds of the protocol model:
 |---|---|---|---|
 | `D1` | A server has sent a storage write for every change to its promise, its accepted entries and its snapshot index (`storage_matches_memory`). | `SIM` | Every run with the dets backend or the write-ahead log backend. |
 | `D2` | `K2` to `K5` hold when a killed node loses the file data and the directory operations that the node did not sync. | `SIM` | The write-ahead log workload, on the simulated disk of eta. |
-| `D7` | `K2` to `K5` hold when a write, a sync or a rename of a file fails. A server whose storage failed stops, and recovers the state without the failed write or with the whole failed write when it starts again. A state that a server recovered is recovered again after a crash of the node (`disk_recovers`). | `SIM` | The disk errors workload: 150 runs with the write-ahead log backend. Each write, sync and rename fails with a probability of 0.01. |
+| `D7` | `K2` to `K5` hold when a write, a sync or a rename of a file fails. A server whose storage failed stops, and recovers the state without the failed write or with the whole failed write when it starts again. A state that a server recovered is recovered again after a crash of the node (`disk_recovers`). This holds also if the file system drops the data of a failed sync and reports the next sync as successful. | `SIM` | The disk errors workload: 150 runs with the write-ahead log backend. Each write, sync and rename fails with a probability of 0.01, and a failed sync of a file drops the data. |
 | `D4` | An open of the write-ahead log after a torn write of the last record recovers the data before that record, and removes the rest of the record from the file. | `EXH` | One log with two records. The second record is cut at every length (`torn_write_test`). |
 | `D5` | Both durable backends recover the stored state after the process that opened the store closes it or is killed. | `GEN` | Real files. 20 seeds for each backend. Each seed gives 6 rounds of 1 to 8 random batches (`peace_storage_check`). |
 | `D6` | An open of the write-ahead log returns an error if one byte of a record that a valid record follows, or one byte of a checkpoint, has changed. | `EXH` | Each byte in turn, with one changed value for each byte: the first record of one log with two records (`damaged_record_test`), and two checkpoints (`damaged_checkpoint_test`, `damaged_stream_checkpoint_test`). |
@@ -301,13 +301,11 @@ this file is also not verified.
   contain it.
 - **Sessions after eviction.** A copy of the first value of an evicted
   session that is decided later is applied again.
-- **A sync that succeeds after a failed sync without writing the data.**
-  Some file systems, including file systems of Linux, drop the data of a
-  failed sync and report the next sync as successful. A server that is
-  started again on the same files, without a restart of the machine, can
-  then recover data that is not durable. In the simulated disk of eta, the
-  data stays not durable until a sync succeeds. `D7` does not cover this
-  case.
+- **A failed sync of a dets file.** Some file systems, including file
+  systems of Linux, drop the data of a failed sync and report the next sync
+  as successful. A server with the dets backend that is started again,
+  without a restart of the machine, can then recover data that is not
+  durable. `D7` covers the write-ahead log only.
 - **Failed reads and damaged data in the simulation.** The simulated disk
   does not make an open, a read or a delete of a file fail, and does not
   change data that was synced. `D4` and `D6` cover damage for the cases that

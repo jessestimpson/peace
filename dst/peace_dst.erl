@@ -137,7 +137,10 @@
 %%
 %% `disk_errors => P', with `disk => wal', makes each write, sync and rename
 %% of a file fail with the probability P. The failures are those of `error_p'
-%% of `eta_disk'. A failed write stores a part of the data. A server whose
+%% of `eta_disk'. A failed write stores a part of the data. A failed sync
+%% drops the data that was not durable: a reader still sees the data, and a
+%% later sync returns `ok' and does not make the data durable. This is the
+%% value `drop' of `failed_sync' of `eta_disk'. A server whose
 %% storage fails stops. Its node continues to run, so the files keep the data
 %% that was not synced. The operation `{restart, I}' starts the first server
 %% at or after `I' that does not run. A restart and a later crash of the node
@@ -824,7 +827,7 @@ execute({rumour, I}, S = #{tab := Tab, ids := Ids, n := N, storage_loss := Loss}
             S
     end;
 execute(boot, S = #{n := N, disk_errors := ErrorP}) ->
-    _ = ErrorP > 0.0 andalso eta_disk:set_policy((eta_disk:policy())#{error_p => ErrorP}),
+    _ = ErrorP > 0.0 andalso eta_disk:set_policy((eta_disk:policy())#{error_p => ErrorP, failed_sync => drop}),
     lists:foldl(fun(I, Acc) -> execute({restart, I}, Acc) end, S#{booted := true}, lists:seq(1, N));
 execute({restart, I}, S = #{booted := true, storage_loss := Loss, disk_errors := ErrorP, n := N}) when
     Loss; ErrorP > 0.0

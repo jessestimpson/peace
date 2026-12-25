@@ -68,9 +68,9 @@ Status: done on 2026-11-12. The results are in
 Remaining limitations:
 
 - The simulation makes writes, syncs and renames fail for the write-ahead
-  log. It does not make reads fail, does not damage synced data, and does
-  not contain a file system that drops data after a failed sync. The last
-  item needs a new policy in eta.
+  log. It does not make reads fail and does not damage synced data.
+- After a failed sync, the dets backend can recover data that is not
+  durable. The write-ahead log writes the recovered records again.
 - A checkpoint rewrites the whole machine state. See milestone 4.
 - The log is shortened only by a snapshot. With
   `snapshot_interval => infinity` the log grows without limit.

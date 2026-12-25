@@ -44,22 +44,54 @@ failed_sync_test() ->
         ?assert(lists:member(Recovered, [s1(), s2()]))
     end).
 
-%% An open syncs the data that it recovers, and returns an error if the
-%% sync fails. A server must not use recovered data that is not durable.
-failed_sync_in_open_test() ->
+%% An open writes the data that it recovers to a new file. If that fails, the
+%% open returns an error, and the next open recovers the data. A server must
+%% not use recovered data that is not durable.
+failed_open_test() ->
     with_dir(fun(Dir) ->
-        ok = ?IO:arm({sync, eio}),
-        %% The first open creates the log. The second open finds the log.
-        ?assertMatch({error, {create_log, _}}, peace_storage_wal:open(?ID, #{dir => Dir, io => ?IO})),
-        ?assertMatch({error, {sync_log, _}}, peace_storage_wal:open(?ID, #{dir => Dir, io => ?IO})),
-        ok = ?IO:disarm(),
+        lists:foreach(
+            fun(Fault) ->
+                Sub = filename:join(Dir, integer_to_list(erlang:phash2(Fault))),
+                OpenFails = fun() ->
+                    ok = ?IO:arm(Fault),
+                    ?assertMatch(
+                        {error, {create_log, _}},
+                        peace_storage_wal:open(?ID, #{dir => Sub, io => ?IO}),
+                        Fault
+                    ),
+                    ok = ?IO:disarm()
+                end,
+                %% The first open has no log to recover.
+                OpenFails(),
+                {W0, _} = open(Sub),
+                {ok, _} = peace_storage_wal:write(b1(), W0),
+                OpenFails(),
+                {_, Recovered} = open(Sub),
+                ?assertEqual(s1(), Recovered, Fault),
+                ?assertEqual([], filelib:wildcard(filename:join([Sub, "*", "*.tmp"])))
+            end,
+            [{sync, eio}, {write, 0, enospc}, {write, 8, enospc}, {rename, eio}]
+        )
+    end).
+
+%% An open replaces the file of the log. The records are written again, so a
+%% sync of the new file makes them durable. See "Recovered data is durable"
+%% in `peace_storage_wal'.
+open_writes_the_log_again_test() ->
+    with_dir(fun(Dir) ->
         {W0, _} = open(Dir),
         {ok, _} = peace_storage_wal:write(b1(), W0),
-        ok = ?IO:arm({sync, eio}),
-        ?assertMatch({error, {sync_log, _}}, peace_storage_wal:open(?ID, #{dir => Dir, io => ?IO})),
-        ok = ?IO:disarm(),
-        {_, Recovered} = open(Dir),
-        ?assertEqual(s1(), Recovered)
+        Log = log(Dir),
+        {ok, Before} = file:read_file(Log),
+        ok = file:make_link(Log, Log ++ ".old"),
+        {W1, Recovered} = open(Dir),
+        ?assertEqual(s1(), Recovered),
+        ?assertEqual({ok, Before}, file:read_file(Log)),
+        %% A write goes to the new file and not to the earlier file.
+        {ok, _} = peace_storage_wal:write(b2(), W1),
+        ?assertEqual({ok, Before}, file:read_file(Log ++ ".old")),
+        {_, Recovered2} = open(Dir),
+        ?assertEqual(s2(), Recovered2)
     end).
 
 full_disk_test() ->
@@ -245,13 +277,14 @@ stream_checkpoint_test() ->
         {ok, W3} = peace_storage_wal:snapshot_stream_chunk(First, W2),
         {ok, W4} = peace_storage_wal:write(b3(), W3),
         W5 = stream(Rest, W4),
-        {ok, W6} = peace_storage_wal:snapshot_stream_end(Size, Crc, W5),
+        {ok, _} = peace_storage_wal:snapshot_stream_end(Size, Crc, W5),
         Expected = #{promised => {2, ?ID}, snapshot => {2, streamed()}, entries => #{3 => entry(1, c)}},
         [Ckpt] = filelib:wildcard(filename:join([Dir, "*", "*.ckpt"])),
         %% The checkpoint holds the snapshot in more than one record.
         {ok, Bin} = file:read_file(Ckpt),
         ?assert(length(binary:matches(Bin, <<16#70656163:32>>)) > 3),
-        ?assertEqual(Expected, element(2, open_chunked(Dir))),
+        {W6, Recovered} = open_chunked(Dir),
+        ?assertEqual(Expected, Recovered),
         {ok, _} = peace_storage_wal:write(#{entries => [{4, entry(2, d)}]}, W6),
         {_, #{entries := Entries}} = open_chunked(Dir),
         ?assertEqual([3, 4], lists:sort(maps:keys(Entries)))

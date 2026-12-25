@@ -31,7 +31,8 @@
 %%   entries above the snapshot, and syncs the file.</li>
 %% <li>The backend renames the temporary file to `G+1.ckpt' and syncs the
 %%   directory.</li>
-%% <li>The backend creates `G+1.wal' and syncs it.</li>
+%% <li>The backend creates `G+1.wal'. It writes and syncs a temporary file,
+%%   renames it, and syncs the directory.</li>
 %% <li>The backend deletes the files of generation `G'.</li>
 %% </ol>
 %%
@@ -86,13 +87,26 @@
 %%
 %% == Recovered data is durable ==
 %%
-%% The files can hold data that is not durable when `open/2' reads them. If
-%% a sync fails, the server stops, and the record that it wrote can be in
-%% the log. If only the process of the server stops, the same is true of a
+%% The log can hold data that is not durable when `open/2' reads it. If a
+%% sync fails, the server stops, and the record that it wrote can be in the
+%% log. If only the process of the server stops, the same is true of a
 %% record that was not yet synced. A server that recovers such a record acts
-%% on it, and does not write it again. `open/2' therefore syncs the log and
-%% the directory before it returns. It deletes the files of other
-%% generations after that sync.
+%% on it, and does not write it again.
+%%
+%% A sync of the log is not sufficient. After a sync has failed, a file
+%% system can report the next sync of the file as successful, although the
+%% data was not written. `open/2' therefore writes the header and the valid
+%% records of the log to a temporary file, syncs the temporary file, renames
+%% it to the name of the log, and syncs the directory. A crash before the
+%% rename leaves the earlier log. `open/2' deletes the files of other
+%% generations after that.
+%%
+%% An open replaces the file of the log. A process that opened the log
+%% earlier must not write after the open. `peace_writer' waits until the
+%% earlier storage process has stopped.
+%%
+%% A checkpoint is not written again. A checkpoint gets its name only after
+%% every sync of its data has succeeded.
 %%
 %% == Limitations ==
 %%
@@ -102,18 +116,13 @@
 %% <li>The checkpoint is read twice at a restart. `open/2' checks every
 %%   record, and the server then reads the snapshot with
 %%   `snapshot_read/2'.</li>
-%% <li>`open/2' reads the whole log into memory.</li>
+%% <li>`open/2' reads the whole log into memory, and writes it again.</li>
 %% <li>The last call of a checkpoint writes every entry above the snapshot
 %%   in one record.</li>
 %% <li>The log is only shortened by a snapshot. With
 %%   `snapshot_interval => infinity' the log grows without limit.</li>
 %% <li>The backend holds in memory a map of the entries above the snapshot,
 %%   to write them into the next checkpoint.</li>
-%% <li>After a sync has failed, some file systems report the next sync of
-%%   the file as successful, although the data was not written. `open/2'
-%%   does not detect this. A restart of a server on the same files after a
-%%   failed sync is therefore safe only if the file system reports the
-%%   error again or writes the data.</li>
 %% </ul>
 -module(peace_storage_wal).
 
@@ -221,9 +230,9 @@ other_generation_files(Dir, Generation, Checkpoints, Logs) ->
 
 open_generation(Dir, Generation, OtherFiles, Args) ->
     maybe
-        {ok, Contents, Snapshot} ?= recover_generation(Dir, Generation),
+        {ok, Contents, Snapshot, Records} ?= recover_generation(Dir, Generation),
         IoMod = maps:get(io, Args, file),
-        {ok, LogFd} ?= open_log(IoMod, Dir, Generation),
+        {ok, LogFd} ?= create_log(IoMod, Dir, Generation, Records),
         ok = delete_files(OtherFiles),
         Wal = #wal{
             dir = Dir,
@@ -236,12 +245,13 @@ open_generation(Dir, Generation, OtherFiles, Args) ->
         {ok, Wal, stored(Contents, Snapshot)}
     end.
 
-%% Reads the checkpoint and the log of the generation.
+%% Reads the checkpoint and the log of the generation. `Records' holds the
+%% bytes of the valid records of the log.
 recover_generation(Dir, Generation) ->
     maybe
         {ok, CheckpointContents, Snapshot} ?= read_checkpoint(Dir, Generation),
-        {ok, Contents} ?= replay(generation_file(Dir, Generation, ".wal"), CheckpointContents),
-        {ok, Contents, Snapshot}
+        {ok, Contents, Records} ?= replay(generation_file(Dir, Generation, ".wal"), CheckpointContents),
+        {ok, Contents, Snapshot, Records}
     end.
 
 read_checkpoint(_Dir, 0) ->
@@ -360,29 +370,33 @@ read_record(Fd) ->
             damaged
     end.
 
-%% Applies every record of the log to `Contents'. Removes a torn write from
-%% the end of the log.
+%% Applies every record of the log to `Contents'. Returns the bytes of the
+%% valid records, without a torn write at the end of the log.
 %%
-%% A log that is shorter than the header means that the server stopped while
-%% it created the log. `open_log/3' creates the log again.
+%% An earlier version of this backend created the log under its name before
+%% the header was synced. A log that is shorter than the header holds no
+%% record.
 replay(Path, Contents) ->
     case file:read_file(Path) of
         {error, enoent} ->
-            {ok, Contents};
+            {ok, Contents, <<>>};
         {ok, Short} when byte_size(Short) < byte_size(?HEADER) ->
-            ok = file:delete(Path),
-            {ok, Contents};
+            {ok, Contents, <<>>};
         {ok, <<Header:12/binary, Records/binary>>} when Header =:= ?HEADER ->
-            replay_records(Path, Records, byte_size(Header), Contents);
+            maybe
+                {ok, Replayed, End} ?= replay_records(Path, Records, byte_size(Header), Contents),
+                {ok, Replayed, binary:part(Records, 0, End - byte_size(Header))}
+            end;
         {ok, _Damaged} ->
             {error, {damaged_header, Path}};
         {error, Reason} ->
             {error, {read, Path, Reason}}
     end.
 
-%% `Offset' is the position of `Records' in the log.
-replay_records(_Path, <<>>, _Offset, Contents) ->
-    {ok, Contents};
+%% `Offset' is the position of `Records' in the log. Returns the position of
+%% the end of the last valid record.
+replay_records(_Path, <<>>, Offset, Contents) ->
+    {ok, Contents, Offset};
 replay_records(Path, Records, Offset, Contents) ->
     case next_record(Records) of
         {ok, Batch, Rest} ->
@@ -393,8 +407,7 @@ replay_records(Path, Records, Offset, Contents) ->
                 true ->
                     {error, {damaged_record, Path, Offset}};
                 false ->
-                    ok = truncate(Path, Offset),
-                    {ok, Contents}
+                    {ok, Contents, Offset}
             end
     end.
 
@@ -408,13 +421,6 @@ valid_record_at_any([], _Bytes) ->
 valid_record_at_any([{Position, _Length} | Markers], Bytes) ->
     <<_:Position/binary, Candidate/binary>> = Bytes,
     next_record(Candidate) =/= damaged orelse valid_record_at_any(Markers, Bytes).
-
-truncate(Path, Offset) ->
-    {ok, LogFd} = file:open(Path, [read, write, raw, binary]),
-    {ok, Offset} = file:position(LogFd, Offset),
-    ok = file:truncate(LogFd),
-    ok = file:sync(LogFd),
-    file:close(LogFd).
 
 %% Returns the recovered data without the keys that have no value.
 stored(#contents{promised = Promised, meta = Meta, entries = Entries}, Snapshot) ->
@@ -523,7 +529,7 @@ complete_checkpoint(Wal = #wal{dir = Dir, io_mod = IoMod, checkpoint = Checkpoin
         ok = file:close(TmpFd),
         ok = io_rename(IoMod, TmpPath, generation_file(Dir, Generation, ".ckpt")),
         ok = sync_dir(IoMod, Dir),
-        {ok, LogFd} = open_log(IoMod, Dir, Generation),
+        {ok, LogFd} = create_log(IoMod, Dir, Generation, <<>>),
         _ = file:close(OldLogFd),
         _ = file:delete(generation_file(Dir, OldGeneration, ".wal")),
         _ = file:delete(generation_file(Dir, OldGeneration, ".ckpt")),
@@ -551,46 +557,32 @@ encode_checkpoint_end(Contents, #checkpoint{index = Index, size = Size}) ->
     #contents{promised = Promised, meta = Meta, entries = Entries} = Contents,
     encode_record({checkpoint, Promised, Index, Size, Entries, Meta}).
 
-%% Opens the log of a generation for appending. Creates the log if it does
-%% not exist. The log and the directory are durable after this function has
-%% returned. See "Recovered data is durable".
-open_log(IoMod, Dir, Generation) ->
+%% Creates the log of a generation with the bytes `Records', and opens the
+%% log for appending. A log that exists is replaced. The log is durable after
+%% this function has returned. See "Recovered data is durable".
+create_log(IoMod, Dir, Generation, Records) ->
     Path = generation_file(Dir, Generation, ".wal"),
-    case filelib:is_regular(Path) of
-        true ->
-            open_existing_log(IoMod, Dir, Path);
-        false ->
-            create_log(IoMod, Dir, Path)
-    end.
-
-open_existing_log(IoMod, Dir, Path) ->
+    TmpPath = generation_file(Dir, Generation, ".wal.tmp"),
     maybe
-        {ok, LogFd} ?= io_open(IoMod, Path, [append, raw, binary]),
-        Synced = io_sync(IoMod, LogFd),
-        DirSynced = sync_dir(IoMod, Dir),
-        case {Synced, DirSynced} of
-            {ok, ok} ->
+        {ok, LogFd} ?= io_open(IoMod, TmpPath, [write, raw, binary]),
+        case write_log(IoMod, Dir, LogFd, TmpPath, Path, Records) of
+            ok ->
                 {ok, LogFd};
-            Failed ->
+            {error, Reason} ->
                 _ = file:close(LogFd),
-                {error, {sync_log, Failed}}
+                {error, {create_log, Reason}}
         end
     end.
 
-create_log(IoMod, Dir, Path) ->
+%% The handle stays open after the rename. Its position is the end of the
+%% log, so later writes append.
+write_log(IoMod, Dir, LogFd, TmpPath, Path, Records) ->
     maybe
-        {ok, LogFd} ?= io_open(IoMod, Path, [append, raw, binary]),
-        Written = io_write(IoMod, LogFd, ?HEADER),
-        Synced = io_sync(IoMod, LogFd),
-        DirSynced = sync_dir(IoMod, Dir),
-        create_log_result(Written, Synced, DirSynced, LogFd)
+        ok ?= io_write(IoMod, LogFd, [?HEADER, Records]),
+        ok ?= io_sync(IoMod, LogFd),
+        ok ?= io_rename(IoMod, TmpPath, Path),
+        sync_dir(IoMod, Dir)
     end.
-
-create_log_result(ok, ok, ok, LogFd) ->
-    {ok, LogFd};
-create_log_result(Written, Synced, DirSynced, LogFd) ->
-    _ = file:close(LogFd),
-    {error, {create_log, {Written, Synced, DirSynced}}}.
 
 sync_dir(IoMod, Dir) ->
     maybe
