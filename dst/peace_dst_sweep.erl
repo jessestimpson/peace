@@ -76,6 +76,8 @@ workloads() ->
         faults(dets_flexible, Four#{disk => dets}),
         {wal, fun(Seed) -> peace_dst_tests:wal(Seed, #{}) end},
         {wal_flexible, fun(Seed) -> peace_dst_tests:wal(Seed, Four) end},
+        {disk_errors, fun(Seed) -> peace_dst_tests:wal(Seed, #{disk_errors => 0.01}) end},
+        {disk_errors_flexible, fun(Seed) -> peace_dst_tests:wal(Seed, Four#{disk_errors => 0.01}) end},
         faults(slow_snapshots, #{chunk_ms => 2}),
         faults(slow_snapshots_churn, Churn#{chunk_ms => 2}),
         faults(sessions, #{retry => pipeline}),

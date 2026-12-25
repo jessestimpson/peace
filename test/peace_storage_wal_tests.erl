@@ -44,6 +44,24 @@ failed_sync_test() ->
         ?assert(lists:member(Recovered, [s1(), s2()]))
     end).
 
+%% An open syncs the data that it recovers, and returns an error if the
+%% sync fails. A server must not use recovered data that is not durable.
+failed_sync_in_open_test() ->
+    with_dir(fun(Dir) ->
+        ok = ?IO:arm({sync, eio}),
+        %% The first open creates the log. The second open finds the log.
+        ?assertMatch({error, {create_log, _}}, peace_storage_wal:open(?ID, #{dir => Dir, io => ?IO})),
+        ?assertMatch({error, {sync_log, _}}, peace_storage_wal:open(?ID, #{dir => Dir, io => ?IO})),
+        ok = ?IO:disarm(),
+        {W0, _} = open(Dir),
+        {ok, _} = peace_storage_wal:write(b1(), W0),
+        ok = ?IO:arm({sync, eio}),
+        ?assertMatch({error, {sync_log, _}}, peace_storage_wal:open(?ID, #{dir => Dir, io => ?IO})),
+        ok = ?IO:disarm(),
+        {_, Recovered} = open(Dir),
+        ?assertEqual(s1(), Recovered)
+    end).
+
 full_disk_test() ->
     with_dir(fun(Dir) ->
         {W0, _} = open(Dir),

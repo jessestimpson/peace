@@ -594,6 +594,48 @@ wal_backend_test_() ->
         ?assert(lists:sum([maps:get(crashes, D) || D <- Disk]) > 0)
     end}.
 
+%% Each write, sync and rename of a file fails with a probability of 0.01.
+%% A server whose storage fails stops, and the harness starts it again on
+%% the same files. The server recovers the state without the batch that
+%% failed, or the state with the whole batch. A state that a server
+%% recovered is durable: a later crash of the node does not lose it.
+disk_errors_test_() ->
+    {timeout, ?TIMEOUT, fun() ->
+        ok = peace_dst:reset_stats(),
+        Five = #{disk_errors => 0.01, servers => 5, quorum => {counting, 4, 2}},
+        Results =
+            sweep(lists:seq(1, 100), fun(Seed) -> wal(Seed, #{disk_errors => 0.01}) end) ++
+                sweep(lists:seq(1, 50), fun(Seed) -> wal(Seed, Five) end),
+        Stats = peace_dst:stats(),
+        exercised(Stats),
+        %% Batches, chunks of a snapshot, ends of a snapshot and opens
+        %% failed. Servers recovered some of the batches that failed.
+        [
+            ?assert(maps:get(Counter, Stats, 0) > 0, {Counter, Stats})
+         || Counter <- [storage_failures, stream_failures, checkpoint_failures, failed_opens, in_doubt_lost, in_doubt_kept]
+        ],
+        Disk = [maps:get(disk, Result) || Result <- Results],
+        [
+            ?assert(lists:sum([maps:get(Counter, D) || D <- Disk]) > 0, Counter)
+         || Counter <- [write_errors, sync_errors, rename_errors, crashes]
+        ]
+    end}.
+
+%% This test shows that `disk_errors_test_' can fail. The write-ahead log
+%% continues after a failed sync, and a crash of the node then loses data
+%% that the log reported as stored. The search starts near seed 174, which
+%% produces the violation. The same seed passes with the shipped backend.
+ignored_sync_errors_are_caught_test_() ->
+    {timeout, ?TIMEOUT, fun() ->
+        ok = peace_dst:reset_stats(),
+        Config = #{disk_errors => 0.01},
+        {Seed, Result} = first_violation(lists:seq(160, 459), fun(Seed) ->
+            wal(Seed, Config#{mode => ignored_sync_errors})
+        end),
+        ?assertMatch({violation, #{property := disk_recovers}}, maps:get(outcome, Result)),
+        ?assertEqual(ok, maps:get(outcome, run(wal(Seed, Config))), {seed, Seed})
+    end}.
+
 %% Each chunk of a snapshot takes 2 ms to store, so servers commit and take
 %% further snapshots while a snapshot is stored. A snapshot waits for the
 %% snapshot in storage, and a later snapshot replaces a snapshot that waits.

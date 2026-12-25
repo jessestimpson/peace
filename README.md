@@ -172,6 +172,12 @@ finds a damaged record that is not a torn write at the end of the log, the
 server does not start. In both cases an operator must decide what to do
 with the member.
 
+The write-ahead log syncs its files when it opens them, before the server
+uses the recovered data. After a failed sync, some file systems drop the
+data and report the next sync as successful. Restart the machine before you
+start a server again whose sync failed, or replace the member. See "Member
+identity".
+
 ## Features
 
 ### Sessions
@@ -637,6 +643,7 @@ Workloads:
 | Membership | The cluster moves between five configurations of five servers |
 | dets | The dets backend runs alongside the simulated disk, and the two are compared each time a server reopens its file |
 | Write-ahead log | The write-ahead log backend runs in the same way, on eta's simulated disk. A killed node loses the file data and the directory operations that it did not sync. |
+| Disk errors | The write-ahead log workload, in which each write, sync and rename of a file fails with a probability of 0.01. A failed write stores a part of the data. A server whose storage fails stops, and its node continues to run. The harness starts the server again later, and can then kill the node. 150 runs: 100 with three servers, and 50 with five servers and `{counting, 4, 2}`. |
 | Storage loss | Every restart of a server loses the disk of the server. The server starts with a new incarnation and asks to replace the member that it was. The runs also deliver replace requests of incarnations that no longer run. In 80 of the runs, the storage backend supplies the incarnation. |
 | Gates | Every server has a gate. The harness closes the gate of a server and opens every gate, at any time. |
 | Passive servers | A server that restarts after the cluster was formed is passive until a client activates it. The server keeps its stored state, so it is a member that takes no part. |
@@ -678,7 +685,7 @@ submission, that a leader accepts a replacement only from a server that
 ran after the leader started its epoch, and that a server promises and
 accepts nothing while it is passive or its gate is closed.
 
-Seventeen planted bugs confirm that the suite can fail:
+Eighteen planted bugs confirm that the suite can fail:
 
 - a founder without the configuration that forms the cluster, which does
   not ask the leader for the configuration
@@ -694,6 +701,7 @@ Seventeen planted bugs confirm that the suite can fail:
 - a leader that replaces a member without a challenge
 - a dets backend that does not write promises
 - a write-ahead log that never syncs
+- a write-ahead log that continues after a failed sync
 - a deposed leader that does not step down
 - a candidate that leads while behind a snapshot
 - acceptors that ignore read leases
@@ -714,8 +722,13 @@ Limitations:
   moment, and an event that the server began earlier has passed the gate.
   The invariant compares with the next state that the server publishes.
   A promise or an acceptance in that one group of events is not detected.
-- The simulation does not make storage operations fail. Failed writes,
-  failed syncs and damaged records are covered by unit tests.
+- The simulated disk makes writes, syncs and renames fail. It does not make
+  an open, a read or a delete fail, and does not damage synced data. Unit
+  tests cover damaged records.
+- After a failed sync, the data stays not durable until a later sync
+  succeeds. Some file systems drop the data and report the later sync as
+  successful. The simulation does not contain that behaviour.
+- dets operations do not fail in the simulation.
 
 ### Trace validation
 
