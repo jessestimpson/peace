@@ -50,10 +50,11 @@
 -module(peace_core_config).
 
 -export([
-    new/2,
+    new/3,
     none/0,
     address/1,
     applied/1,
+    applied_at/1,
     has_applied/1,
     has_logged/1,
     settled/1,
@@ -90,6 +91,9 @@
 -record(configs, {
     %% The configuration as of the commit index.
     applied :: config(),
+    %% The index of the entry or of the snapshot from which the server has
+    %% `applied'.
+    applied_at :: non_neg_integer(),
     %% The configuration entries in the log above the commit index, keyed by
     %% index.
     logged = #{} :: #{peace:index() => config()}
@@ -97,11 +101,12 @@
 
 -opaque configs() :: #configs{}.
 
-%% @doc Returns the configurations of a server that has applied `Applied'
-%% and whose log above the commit index is `Log'.
--spec new(config(), #{peace:index() => peace_core:entry()}) -> configs().
-new(Applied, Log) ->
-    #configs{applied = Applied, logged = maps:filtermap(fun config_of_entry/2, Log)}.
+%% @doc Returns the configurations of a server that has the configuration
+%% `Applied' as of `Index' and whose log above `Index' is `Log'.
+-spec new(non_neg_integer(), config(), #{peace:index() => peace_core:entry()}) -> configs().
+new(Index, Applied, Log) ->
+    Logged = maps:filtermap(fun config_of_entry/2, Log),
+    #configs{applied = Applied, applied_at = Index, logged = Logged}.
 
 config_of_entry(_Index, {_Epoch, {'$cfg', _Tag, Config}}) ->
     {true, Config};
@@ -125,6 +130,12 @@ address(Other) ->
 -spec applied(configs()) -> config().
 applied(#configs{applied = Applied}) ->
     Applied.
+
+%% @doc The configuration as of the commit index, with the index of the
+%% entry or of the snapshot from which the server has it.
+-spec applied_at(configs()) -> {non_neg_integer(), config()}.
+applied_at(#configs{applied = Applied, applied_at = Index}) ->
+    {Index, Applied}.
 
 %% @doc Returns whether the server has applied a configuration.
 -spec has_applied(configs()) -> boolean().
@@ -305,14 +316,14 @@ logged_after_entries([{Index, _Entry} | Rest], Logged) ->
 %% no longer a configuration entry above the commit index.
 -spec apply_entry(peace:index(), config(), configs()) -> configs().
 apply_entry(Index, Config, Configs = #configs{logged = Logged}) ->
-    Configs#configs{applied = Config, logged = maps:remove(Index, Logged)}.
+    Configs#configs{applied = Config, applied_at = Index, logged = maps:remove(Index, Logged)}.
 
 %% @doc The server installed a snapshot as of `Index' that holds the
 %% configuration `Config'.
 -spec install(peace:index(), config(), configs()) -> configs().
 install(Index, Config, Configs = #configs{logged = Logged}) ->
     Above = maps:filter(fun(LoggedIndex, _Config) -> LoggedIndex > Index end, Logged),
-    Configs#configs{applied = Config, logged = Above}.
+    Configs#configs{applied = Config, applied_at = Index, logged = Above}.
 
 %% @doc The server stored `Simple' as the configuration that formed the
 %% cluster.

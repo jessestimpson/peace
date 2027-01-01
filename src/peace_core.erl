@@ -528,6 +528,7 @@
 -export([
     id/1,
     formed/1,
+    applied_config/1,
     role/1,
     leader/1,
     members/1,
@@ -684,7 +685,7 @@ init(Config = #{id := Address, machine := Machine}, Stored, Now) ->
         config_request = not ?PLANTED(unsafe_no_config_request, Config),
         quorum_check = not ?PLANTED(unsafe_no_quorum_check, Config),
         base_index = BaseIndex,
-        configs = peace_core_config:new(Applied, Log),
+        configs = peace_core_config:new(SnapshotIndex, Applied, Log),
         use_joint = not ?PLANTED(unsafe_no_joint, Config),
         session_order = not ?PLANTED(unsafe_no_session_order, Config),
         propose_to_quorum = maps:get(propose_to, Config, all) =:= quorum,
@@ -736,7 +737,8 @@ handle(Event, Now, Core) ->
 handle(Event, Core0) ->
     {Compacted, Snapshot} = take_due_snapshot(Core0),
     {Handled, Effects} = event(Event, Compacted),
-    {Core, Membership} = peace_core_membership:finish_membership_change(Handled),
+    {Core, Membership} =
+        peace_core_membership:finish_membership_change(applied_config(Core0), Handled),
     {Core, Snapshot ++ Effects ++ Membership}.
 
 take_due_snapshot(Core = #core{commit_index = Commit, log = Log}) ->
@@ -1016,6 +1018,14 @@ message({learned, Entries}, Peer, Core) ->
 %% A server that was removed and has not learned of its removal is the kind
 %% of server that sends such a prepare or prevote.
 %%
+%% The sender can also be a member of a later configuration that this server
+%% has not learned. This server therefore asks the sender for the decided
+%% values that this server does not have. This server answers the next
+%% request of the sender after it has learned the later configuration.
+%% Without this step, no server becomes the leader if this server is needed
+%% for a phase-one quorum of the later configuration and the members of the
+%% earlier configuration have stopped.
+%%
 %% A server that has no configuration answers every server. Such a server
 %% has promised nothing under its incarnation, and its answer counts only
 %% for a configuration that names its incarnation. See "Member identity".
@@ -1025,7 +1035,8 @@ election_request(Msg, Peer, Core) ->
         true ->
             election_request_of_member(Msg, Peer, Core);
         false ->
-            {Core, []}
+            Catchup = #catchup{first_index = Core#core.commit_index + 1},
+            {Core, [{send, Peer, Catchup}]}
     end.
 
 election_request_of_member(#prepare{epoch = Epoch, first_index = From}, Peer, Core) ->
@@ -1763,6 +1774,12 @@ decided_value(_Index, {learned, {'$cfg', _Tag, Config}}) ->
     {true, {cfg, Config}};
 decided_value(_Index, _Undecided) ->
     false.
+
+%% @doc Returns the configuration that this server has applied, with the
+%% index of the entry or of the snapshot from which the server has it.
+-spec applied_config(core()) -> {non_neg_integer(), config()}.
+applied_config(#core{configs = Configs}) ->
+    peace_core_config:applied_at(Configs).
 
 -spec overview(core()) -> map().
 overview(Core = #core{}) ->

@@ -137,6 +137,9 @@
     %% The transfer id and the bytes of each snapshot in `snapshots' that
     %% this server received, by index. See `install_received/3'.
     received = #{} :: #{peace:index() => {peace_transfer:id(), binary()}},
+    %% The configuration that this server has applied, and the write that
+    %% made it durable. See "The write of a configuration".
+    config_write :: config_write(),
     %% The `accept' messages that wait for a write. Each element holds the
     %% sequence number of the write and the effects, in order.
     held_accepts = [] :: [{pos_integer(), [peace_core:effect()]}],
@@ -184,6 +187,17 @@
     %% only in a test build. See `tracer/1'.
     tracer :: undefined | fun((step()) -> term())
 }).
+
+%% `Applied' is the configuration that this server has applied, with its
+%% index. `Seq' is the sequence number of a write that was synced and that
+%% covers the entry of the configuration. `InSnapshot' is whether that write
+%% held a snapshot.
+-type config_write() ::
+    {
+        Applied :: {non_neg_integer(), peace_core:config()},
+        Seq :: non_neg_integer(),
+        InSnapshot :: boolean()
+    }.
 
 %% One step of `peace_core', for trace validation against the TLA+ model.
 %% A step contains:
@@ -446,6 +460,7 @@ init_core(Config = #{id := Id, machine := Machine}, Writer, Stored) ->
         writer = Writer,
         machine = Machine,
         snapshot_form = peace_storage:snapshot_form(StorageMod),
+        config_write = {peace_core:applied_config(Core), 0, false},
         transfer = peace_transfer:new(ChunkBytes, ElectionMs),
         election_ms = ElectionMs,
         heartbeat_ms = maps:get(heartbeat_ms, Config, max(1, ElectionMs div 5)),
@@ -484,6 +499,8 @@ handle_call({value, Value, Session}, From, State) ->
     {noreply, handle_request({value, From, Value, Session}, State)};
 handle_call({reconfigure, NewConfig}, From, State) ->
     {noreply, handle_event({reconfigure, From, NewConfig}, State)};
+handle_call({reconfigure, NewConfig, return_config}, From, State) ->
+    {noreply, handle_event({reconfigure, {return_config, From}, NewConfig}, State)};
 handle_call({form, NewConfig}, From, State) ->
     {noreply, handle_event({form, From, NewConfig}, State)};
 handle_call({form, NewConfig, {machine_state, MachineState}}, From, State) ->
@@ -492,6 +509,10 @@ handle_call(activate, From, State) ->
     {noreply, handle_event({activate, From}, State)};
 handle_call({replace, NewMembers}, From, State) ->
     {noreply, handle_event({replace, From, NewMembers}, State)};
+handle_call({replace, NewMembers, return_config}, From, State) ->
+    {noreply, handle_event({replace, {return_config, From}, NewMembers}, State)};
+handle_call(stored_config, _From, State = #state{core = Core}) ->
+    {reply, {ok, peace_core:id(Core), stored_config(State)}, State};
 handle_call(identity, _From, State = #state{core = Core}) ->
     {reply, {ok, peace_core:id(Core), config_in_force(Core)}, State};
 handle_call({consistent_query, Query}, From, State) ->
@@ -507,6 +528,19 @@ handle_call(overview, _From, State = #state{core = Core}) ->
     {reply, Overview#{message_versions => #{own => Versions, peers => PeerVersions}}, State};
 handle_call(_Other, _From, State) ->
     {reply, {error, unknown_call}, State}.
+
+%% Returns the configuration that this server has applied if it is durable,
+%% or `none'. See "The write of a configuration".
+stored_config(#state{config_write = {{_Index, Config}, Seq, InSnapshot}} = State) ->
+    #state{core = Core, returned_seq = Returned, snapshots = Snapshots} = State,
+    {_AppliedIndex, Applied} = peace_core:applied_config(Core),
+    IsStored = Seq =< Returned andalso (not InSnapshot orelse Snapshots =:= []),
+    case IsStored andalso Config =:= Applied of
+        true ->
+            Config;
+        false ->
+            none
+    end.
 
 %% Returns the configuration in force at this server, or `none'.
 config_in_force(Core) ->
@@ -1115,6 +1149,22 @@ report_step(_State, _Step) ->
 %% reports the entries that this server has accepted, and every one of
 %% those entries is then stored.
 %%
+%% == The write of a configuration ==
+%%
+%% A write that contains only decided entries is not synced. See
+%% `merge_batches/1'. A write in which this server applies a configuration
+%% is an exception, and is synced. The reason is the following. A server
+%% that has applied `final(New)' needs quorums of `New' only. If the server
+%% loses the record that the entry is decided, the server has the joint
+%% configuration again. It then needs a phase-one quorum of the old
+%% configuration too, and the old members may have been stopped. That is
+%% safe, but the cluster can have no leader.
+%%
+%% `config_write' holds the configuration and the sequence number of the
+%% write. `stored_config/1' returns the configuration after the write has
+%% returned. `peace:change_members/4' and `peace:replace_member/3' wait
+%% until a phase-two quorum returns the new configuration.
+%%
 %% == A server with a tracer ==
 %%
 %% A server that has a tracer waits for every write. Trace validation
@@ -1131,12 +1181,36 @@ report_step(_State, _Step) ->
 perform(Effects, State) ->
     {Batches, Others} = split_persists(Effects, [], []),
     Coalesced = coalesce(Others),
-    {Write, WithoutPromise} = merge_batches(Batches),
+    {Merged, WithoutPromise} = merge_batches(Batches),
+    {Write, Recorded} = sync_new_config(Merged, State),
     case WithoutPromise andalso State#state.tracer =:= undefined of
         true ->
-            perform_without_wait(Write, Coalesced, State);
+            perform_without_wait(Write, Coalesced, Recorded);
         false ->
-            perform_after_write(Write, Coalesced, State)
+            perform_after_write(Write, Coalesced, Recorded)
+    end.
+
+%% See "The write of a configuration". If there is no write, the next write
+%% is synced.
+sync_new_config(Write, State) when map_size(Write) =:= 0 ->
+    {Write, State};
+sync_new_config(Write, State = #state{core = Core, config_write = {Recorded, _, _}}) ->
+    case peace_core:applied_config(Core) of
+        Applied when Applied =:= Recorded ->
+            {Write, State};
+        Applied ->
+            ConfigWrite = {Applied, seq_of_write(Write, State), is_map_key(snapshot, Write)},
+            {maps:remove(sync, Write), State#state{config_write = ConfigWrite}}
+    end.
+
+%% The sequence number that `send_write/2' gives to a write. A snapshot has
+%% no sequence number.
+seq_of_write(Write, #state{sent_seq = LastSeq}) ->
+    case maps:size(maps:remove(snapshot, Write)) of
+        0 ->
+            LastSeq;
+        _ ->
+            LastSeq + 1
     end.
 
 %% Returns the batches of the persist effects and the other effects, both in
@@ -1476,7 +1550,9 @@ close_built_msgs([{Peer, Built} | Rest], Coalesced) ->
 %% `learned' entry records that an index is decided. The decision itself is
 %% already durable, because a phase-two quorum has stored its acceptances.
 %% If the `learned' entry is lost in a restart, the server holds the index
-%% as accepted and learns again that it is decided.
+%% as accepted and learns again that it is decided. `perform/2' removes the
+%% key if this server applies a configuration. See "The write of a
+%% configuration".
 -spec merge_batches([peace_storage:batch()]) -> {peace_storage:batch(), boolean()}.
 merge_batches(Batches) ->
     {Fields, Entries} = merge_fields_and_entries(Batches, #{}, #{}),
@@ -1535,6 +1611,13 @@ perform_effect({send, {any, Address}, Msg}, State) ->
     send_envelope(peace_msg, Address, any, Msg, State);
 perform_effect({send, Member, Msg}, State) ->
     send_msg(Member, Msg, State);
+perform_effect({reply, {return_config, From}, {ok, ok, Leader}}, State = #state{core = Core}) ->
+    {_Index, Config} = peace_core:applied_config(Core),
+    ok = reply_to_client(From, {ok, {config, Config}, Leader}),
+    State;
+perform_effect({reply, {return_config, From}, Reply}, State) ->
+    ok = reply_to_client(From, Reply),
+    State;
 perform_effect({reply, From, Reply}, State) ->
     ok = reply_to_client(From, Reply),
     State;

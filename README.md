@@ -143,9 +143,11 @@ handles further events while a write is in progress.
 
 The write-ahead log syncs every write that contains a promise, a proposal
 or a snapshot. A server does not wait for the write of a snapshot. A write
-that contains only `learned` entries is not synced.
+that contains only `learned` entries is not synced, with one exception.
 A `learned` entry records that an index is decided. The decision is already
-durable, because a phase-two quorum has stored its acceptances.
+durable, because a phase-two quorum has stored its acceptances. The
+exception is a write in which the server applies a configuration. See
+[Membership change](#membership-change).
 
 A server performs an effect only after every storage write that the effect
 depends on has returned:
@@ -331,6 +333,29 @@ state has no configuration. It waits until a configuration includes it.
 ok = peace:start_server(#{id => D, machine => Machine}),
 {ok, ok, _} = peace:change_members([A, B, C], [B, C, D], majority).
 ```
+
+`change_members` and `replace_member` return `{ok, ok, Leader}` after a
+phase-two quorum of the new configuration has stored that it applied the new
+configuration. The removed servers are then not needed again, also if every
+server loses power, and may be stopped. The leader sends its commit index to
+the members as soon as the change is decided, and each member then applies
+and syncs the new configuration. The call asks each member every 10 ms. If
+the message of the leader is lost, the members learn the decision with the
+next heartbeat.
+
+`{timeout, Server}` and `{error, leadership_lost}` mean that the change may
+have completed, or may still complete. Do not stop the removed servers after
+such an answer. Repeat the call. If the change has completed, the repeated
+call waits for the stored configuration and returns `{ok, ok, Leader}`.
+
+Limitations of membership change:
+
+- A replacement that a server requests with `rejoin` has no caller. No
+  function reports that its configuration is stored.
+- If another change completes while a call waits, the call can return
+  `{timeout, Leader}` although its change has completed.
+- A member that runs a version of peace without this wait does not report
+  its stored configuration. The call does not wait for that member.
 
 ### Member identity
 
@@ -831,6 +856,10 @@ The tests in [test/](test/) cover:
   fast (unsafe)
 - quorum arithmetic
 - whole clusters on real processes
+- the loss of power of every server directly after a membership change or a
+  replacement, followed by the loss of one member of the new configuration
+- a member that missed a membership change and learns the change from a
+  candidate
 - the write-ahead log backend on real files, through closes and kills
 - the write-ahead log under injected faults: failed sync, short write, full
   disk, torn write, damaged record, damaged header, damaged checkpoint and

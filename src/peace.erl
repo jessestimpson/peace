@@ -233,6 +233,9 @@
 %% hop takes a full call timeout.
 -define(MAX_HOPS, 5).
 
+%% The time between two questions of `ask_for_stored_config/5'.
+-define(STORED_CONFIG_POLL_MS, 10).
+
 %% @doc Starts one server on each node and forms a cluster of the servers.
 %%
 %% The `peace' application must be running on every node. Every server must
@@ -448,7 +451,8 @@ replace_member(ServerOrServers, New) ->
 %% the member in the quorum system, for example its row in a grid. The
 %% leader makes the change through a joint configuration, as
 %% `change_members/4' does, and the running server then receives the
-%% decided values from the leader.
+%% decided values from the leader. `{ok, ok, Leader}' has the same meaning
+%% as in `change_members/4'.
 %%
 %% `ServerOrServers' are servers of the cluster. `New' must be running.
 %%
@@ -470,7 +474,7 @@ replace_member(ServerOrServers, New) ->
 replace_member(ServerOrServers, New, Timeout) ->
     case server_call(New, identity, Timeout) of
         {ok, Member, _ConfigInForce} ->
-            leader_call(ServerOrServers, {replace, [Member]}, Timeout);
+            change_config(ServerOrServers, {replace, [Member]}, Timeout);
         NoIdentity ->
             NoIdentity
     end.
@@ -793,15 +797,22 @@ change_members(ServerOrServers, Members, Quorum) ->
 %% configuration, a value needs a phase-two quorum of the old configuration
 %% and a phase-two quorum of the new configuration. Therefore there is no
 %% moment at which the old configuration and the new configuration could
-%% decide separately. `{ok, ok, Leader}' means that only the new
-%% configuration is in force.
+%% decide separately.
+%%
+%% `{ok, ok, Leader}' means that only the new configuration is in force, and
+%% that a phase-two quorum of the new configuration has stored this. The
+%% servers that the change removed are then not needed again, also if every
+%% server loses power. `{timeout, Server}' does not mean that. Call this
+%% function again with the same arguments before you stop a server that the
+%% change removed.
 %%
 %% A server that is being added must be running before the change. Start the
 %% new server with `start_server/1'. The new server has no configuration
 %% and waits until it is told about the change. This function asks each
 %% server in `Members' that answers for its incarnation. An address whose
 %% server does not answer stands for the member that has that address. A
-%% server that is removed stops taking part and may then be stopped. If the
+%% server that is removed stops taking part. It may be stopped after this
+%% function has returned `{ok, ok, Leader}'. If the
 %% leader is removed, the leader completes the change and then steps down.
 %%
 %% The change survives a change of leader. `{error, leadership_lost}' and a
@@ -821,7 +832,113 @@ change_members(ServerOrServers, Members, Quorum, Timeout) when is_list(Members) 
         members_at(Members, MemberByServerId),
         quorum_of_members(Quorum, MemberByServerId)
     },
-    leader_call(ServerOrServers, {reconfigure, Configuration}, Timeout).
+    change_config(ServerOrServers, {reconfigure, Configuration}, Timeout).
+
+%% Asks the leader for a change and waits until the new configuration is
+%% stored. With the third element `return_config', the leader answers with
+%% the configuration that it has applied. A leader that runs an earlier
+%% version of peace does not know that form of the request.
+change_config(ServerOrServers, Request = {Kind, Asked}, Timeout) ->
+    Deadline = deadline(Timeout),
+    case leader_call(ServerOrServers, {Kind, Asked, return_config}, Timeout) of
+        {ok, {config, Config}, Leader} ->
+            await_stored_config(Config, Leader, Deadline);
+        {error, unknown_call} ->
+            leader_call(ServerOrServers, Request, time_left(Deadline));
+        NotChanged ->
+            NotChanged
+    end.
+
+%% Waits until a phase-two quorum of `Config' has stored that it applied
+%% `Config'. Every phase-one quorum of `Config' then contains a server that
+%% becomes the leader without the servers of the earlier configuration.
+%%
+%% One process asks each member, so that a member that does not answer does
+%% not delay the others.
+await_stored_config(Config, Leader, Deadline) ->
+    Configs = peace_core_config:new(0, Config, #{}),
+    Ref = make_ref(),
+    Parent = self(),
+    Askers = [
+        spawn_opt(fun() -> ask_for_stored_config(Member, Config, Deadline, Ref, Parent) end, [link, monitor])
+     || Member <- peace_core_config:members(Configs)
+    ],
+    Result = collect_stored([], Configs, Leader, Deadline, Ref),
+    ok = lists:foreach(fun stop_asker/1, Askers),
+    ok = flush_stored(Ref),
+    Result.
+
+collect_stored(Stored, Configs, Leader, Deadline, Ref) ->
+    case peace_core_config:is_phase_two_quorum(Stored, Configs) of
+        true ->
+            {ok, ok, Leader};
+        false ->
+            receive
+                {peace_config_stored, Ref, Member} ->
+                    collect_stored([Member | Stored], Configs, Leader, Deadline, Ref)
+            after time_left(Deadline) ->
+                {timeout, Leader}
+            end
+    end.
+
+%% Asks one member until the member has stored the configuration. A member
+%% that runs an earlier version of peace does not know the request. This
+%% function does not wait for such a member.
+ask_for_stored_config(Member, Config, Deadline, Ref, Parent) ->
+    Answer = server_call(peace_core_config:address(Member), stored_config, time_left(Deadline)),
+    case Answer of
+        {ok, Member, Config} ->
+            report_stored(Member, Ref, Parent);
+        {error, unknown_call} ->
+            report_stored(Member, Ref, Parent);
+        _ ->
+            timer:sleep(?STORED_CONFIG_POLL_MS),
+            ask_again(Member, Config, Deadline, Ref, Parent)
+    end.
+
+ask_again(Member, Config, Deadline, Ref, Parent) ->
+    case time_left(Deadline) of
+        0 ->
+            stop_asking(Parent);
+        _ ->
+            ask_for_stored_config(Member, Config, Deadline, Ref, Parent)
+    end.
+
+report_stored(Member, Ref, Parent) ->
+    Parent ! {peace_config_stored, Ref, Member},
+    stop_asking(Parent).
+
+%% A parent that traps exits then receives no exit message of this process.
+stop_asking(Parent) ->
+    true = unlink(Parent),
+    ok.
+
+%% After the `DOWN' message, the process sends no further message.
+stop_asker({Asker, Monitor}) ->
+    true = unlink(Asker),
+    true = exit(Asker, kill),
+    receive
+        {'DOWN', Monitor, process, Asker, _Reason} ->
+            ok
+    end.
+
+flush_stored(Ref) ->
+    receive
+        {peace_config_stored, Ref, _Member} ->
+            flush_stored(Ref)
+    after 0 ->
+        ok
+    end.
+
+deadline(infinity) ->
+    infinity;
+deadline(Timeout) ->
+    erlang:monotonic_time(millisecond) + Timeout.
+
+time_left(infinity) ->
+    infinity;
+time_left(Deadline) ->
+    max(0, Deadline - erlang:monotonic_time(millisecond)).
 
 members_by_server_id([], _Timeout, MemberByServerId) ->
     MemberByServerId;

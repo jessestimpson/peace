@@ -38,7 +38,7 @@
     ask_for_config/3,
     config_request/2,
     reconfigure/3,
-    finish_membership_change/1,
+    finish_membership_change/2,
     replace/3,
     replace_request/2,
     challenge_ok/3,
@@ -284,18 +284,22 @@ reconfigure_to(_New, ok, _Settled, From, Core) ->
     {Core, [{reply, From, {error, reconfiguration_in_progress}}]}.
 
 %% @doc The actions that a leader must take for the configuration.
-%% `peace_core' calls this function after every event.
--spec finish_membership_change(core()) -> {core(), effects()}.
-finish_membership_change(Core = #core{role = leader, configs = Configs}) ->
+%% `peace_core' calls this function after every event. `Before' is the
+%% configuration that the leader had applied before the event, with its
+%% index.
+-spec finish_membership_change({non_neg_integer(), peace_core:config()}, core()) ->
+    {core(), effects()}.
+finish_membership_change(Before, Core = #core{role = leader, configs = Configs}) ->
     case peace_core_config:settled(Configs) of
         {settled, {joint, _Old, New}} ->
             propose_final(New, Core);
         {settled, {final, {Members, _Spec}}} ->
-            step_down_if_removed(Members, Core);
+            IsNew = peace_core_config:applied_at(Configs) =/= Before,
+            announce_or_step_down(IsNew, lists:member(Core#core.id, Members), Core);
         changing ->
             {Core, []}
     end;
-finish_membership_change(Core) ->
+finish_membership_change(_Before, Core) ->
     {Core, []}.
 
 %% TLA+ MayIntroduce, `final'. The joint entry is decided and no
@@ -310,19 +314,24 @@ kind_of_final(undefined) ->
 kind_of_final(_Caller) ->
     value.
 
+%% The leader sends its commit index to every peer when it applies a final
+%% configuration. The peers then apply the final entry without waiting for
+%% the next heartbeat. Until one of the members knows that the change is
+%% decided, the members cannot elect a leader without the servers that they
+%% replaced. `peace:change_members/4' also waits until a quorum has stored
+%% the configuration. The message has no entries. A peer that lacks the
+%% final entry asks for it.
+%%
 %% A leader that is not a member has completed its own removal. A server
 %% that is still a member becomes the leader after this. The members are
-%% first told that the change is decided. Until one of the members knows
-%% that the change is decided, the members cannot elect a leader without the
-%% servers that they replaced.
-step_down_if_removed(Members, Core0 = #core{id = Id}) ->
-    case lists:member(Id, Members) of
-        true ->
-            {Core0, []};
-        false ->
-            {Core, Follow} = peace_core:follow(Core0, undefined),
-            {Core, peace_core:broadcast(Core0, []) ++ Follow}
-    end.
+%% first told that the change is decided.
+announce_or_step_down(_IsNew, false, Core0) ->
+    {Core, Follow} = peace_core:follow(Core0, undefined),
+    {Core, peace_core:broadcast(Core0, []) ++ Follow};
+announce_or_step_down(true, true, Core) ->
+    {Core, peace_core:broadcast(Core, peace_core:members(Core))};
+announce_or_step_down(false, true, Core) ->
+    {Core, []}.
 
 %% @doc The event `replace'. Replaces members. Each server in `News' takes the place of the member
 %% that has the same address and another incarnation. See "Member identity".

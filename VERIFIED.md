@@ -173,7 +173,7 @@ Bounds of the protocol model:
 
 | Id | Property | Method | Bound |
 |---|---|---|---|
-| `L1` | The client history of appends and consistent reads is linearizable. | `PORC` | 520 simulated runs, 22,089 operations. Workloads: faults, churn, `{counting, 4, 2}`, read leases with clocks 6 per cent fast, membership change, gates, passive servers, formation with a machine state. |
+| `L1` | The client history of appends and consistent reads is linearizable. | `PORC` | 520 simulated runs, 21,596 operations. Workloads: faults, churn, `{counting, 4, 2}`, read leases with clocks 6 per cent fast, membership change, gates, passive servers, formation with a machine state. |
 | `L2` | A consistent query returns a prefix of the decided log that contains every value acknowledged before the query was issued (`linearizable_read`). | `SIM` | Every run. |
 | `L3` | The history of each key of a key-value store on real nodes is linearizable under partitions, kills, pauses, membership changes and changes of the quorum system. | `JEPSEN` | 25 runs of 30 to 300 seconds, with majority, `{counting, 4, 2}`, `{counting, 2, 4}`, grid and weighted quorums: 15 runs on 2026-11-12 to 2026-11-14, and 10 runs on 2026-12-23 on commit `b786b60`. Porcupine found the 215 keys of the 10 runs linearizable. Knossos ran out of memory on 5 of these keys. |
 | `L4` | The same as `L3`, over 24 hours. | `JEPSEN` | 135 runs of 600 seconds on commit `4d31a87`. 9,070 keys, 444,796 acknowledged operations. Porcupine found every key linearizable. Knossos checked 81 runs completely and ran out of memory on 161 keys in the other 54 runs. |
@@ -344,7 +344,7 @@ this file is also not verified.
 | `EXH`, `GEN`, mutations | `make mutations` | about 20 seconds | Yes, on each push | |
 | `SIM` | `make dst` | about 7 minutes | Yes, on each push | |
 | `TRACE` | `make trace` | about 2 minutes | Yes, on each push | |
-| `PORC` | `make porcupine` | about 11 minutes | No. One history needs 17 GB of memory. | 2026-12-23: 10 tests passed in 3 min 12 s. |
+| `PORC` | `make porcupine` | about 11 minutes | No. One history needs 17 GB of memory. | 2027-01-01: 10 tests passed in 3 min 15 s. |
 | `TLC`, quick set | `make tlc` | a few minutes | Yes, on each change in `formal/` | 2026-11-14, [formal/checked.tsv](formal/checked.tsv) |
 | `TLC`, long set | `make tlc-long` | about 2.5 hours | On a manual start | 2026-11-14, [formal/checked.tsv](formal/checked.tsv) |
 | `TLC`, `ReconfigThreeIndexes` | `make tlc-soak` | about 8 hours | No | 2026-11-15, [formal/checked.tsv](formal/checked.tsv) |
