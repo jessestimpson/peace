@@ -687,6 +687,35 @@ a_promise_raises_the_bar_test() ->
     ?assertEqual(leader, role(c, S3)),
     ?assertEqual({final, {[c, d, e], majority}}, peace_core:config(core(c, S3))).
 
+%% Every member of the new configuration applies the final entry without a
+%% heartbeat of the leader. The leader stays a member.
+members_learn_the_final_entry_without_a_heartbeat_test() ->
+    S0 = run(ev(a, force_election, join([d], new([a, b, c], majority)))),
+    S1 = run(ev(a, {reconfigure, r1, {[a, b, d], majority}}, S0)),
+    ?assertEqual({ok, ok, a}, proplists:get_value(r1, replies(S1))),
+    ?assertEqual(leader, role(a, S1)),
+    Applied = [peace_core:applied_config(core(Id, S1)) || Id <- [a, b, d]],
+    ?assertMatch([{2, {final, {[a, b, d], majority}}}], lists:usort(Applied)).
+
+%% a missed the change from [a, b, c] to [a, d, e]. e is then lost, and the
+%% old members b and c are stopped. a and d are a majority of the new
+%% configuration. d is not a member of the configuration that a knows, so a
+%% does not promise to d. a asks d for decided values and learns the new
+%% configuration.
+member_that_missed_the_change_learns_it_from_a_candidate_test() ->
+    S0 = run(ev(b, force_election, join([d, e], new([a, b, c], majority)))),
+    S1 = run(ev(b, {reconfigure, r1, {[a, d, e], majority}}, block([{b, a}], S0))),
+    ?assertEqual({ok, ok, b}, proplists:get_value(r1, replies(S1))),
+    ?assertEqual([a, b, c], members(a, S1)),
+    Gone = [{X, Y} || X <- [b, c, e], Y <- [a, d]] ++ [{Y, X} || X <- [b, c, e], Y <- [a, d]],
+    S2 = lists:foldl(
+        fun(Id, S) -> run(ev(Id, election_timeout, S)) end,
+        block(Gone, S1),
+        [a, d, a, d, a, d]
+    ),
+    ?assertEqual([a, d, e], members(a, S2)),
+    ?assertEqual([leader], [role(Id, S2) || Id <- [a, d], role(Id, S2) =:= leader]).
+
 %% c was removed from the configuration and has not received the change.
 %% A campaign by c cannot disturb the servers that have received the change.
 removed_server_cannot_depose_test() ->
