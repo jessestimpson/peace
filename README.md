@@ -921,7 +921,7 @@ safeguard.
 
 ### Continuous integration
 
-GitHub Actions runs three workflows, with Erlang/OTP 28.3 on
+GitHub Actions runs three workflows, with Erlang/OTP 28.5.0.11 on
 `ubuntu-latest`.
 
 | Workflow | Job | Command | Runs on |
