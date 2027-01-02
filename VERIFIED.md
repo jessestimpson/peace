@@ -92,7 +92,7 @@ Software that peace runs on:
 
 | Dependency | Version | Used for | Behaviour assumed | Treatment in each method |
 |---|---|---|---|---|
-| Erlang/OTP: the emulator, `kernel` and `stdlib` | 28.3 in GitHub Actions, 28 in the Jepsen test | Processes, distribution, files, timers and the monotonic clock | A message between two processes is not altered. `file:sync/1` and `file:datasync/1` return after the data is on the disk. This does not hold on macOS: see `A1`. The monotonic clock does not go backwards. | `EXH`, `GEN`, `JEPSEN`: included. `SIM`, `TRACE`, `PORC`: eta replaces the scheduler, the clock, the network and the disk. `TLC`, `IND`: not in the models. |
+| Erlang/OTP: the emulator, `kernel` and `stdlib` | 28.5.0.11 in GitHub Actions, 28 in the Jepsen test | Processes, distribution, files, timers and the monotonic clock | A message between two processes is not altered. `file:sync/1` and `file:datasync/1` return after the data is on the disk. This does not hold on macOS: see `A1`. The monotonic clock does not go backwards. | `EXH`, `GEN`, `JEPSEN`: included. `SIM`, `TRACE`, `PORC`: eta replaces the scheduler, the clock, the network and the disk. `TLC`, `IND`: not in the models. |
 | The operating system and the disk | Not fixed | Storage of the write-ahead log | Data that was synced is read back unchanged after a restart. This is assumption `A1`. | `EXH`, `GEN`: included. `EXH` changes the files of the write-ahead log. `SIM`: replaced by the simulated disk of eta. `JEPSEN`: included, on one shared disk. |
 
 peace declares no other dependency. `rebar.config` has an empty `deps`
